@@ -5,10 +5,45 @@ project(PhoneCamWindowsReceiver LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Link the MSVC C/C++ runtime statically (/MT) so the shipped exe and the
+# Session-0 virtual-camera DLL carry no dependency on the VC++ redistributable.
+# (The prebuilt FFmpeg DLLs still use the dynamic runtime; the package ships the
+# VC runtime DLLs app-local to cover those.)
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+if(NOT TARGET phonecam-core)
+  add_library(phonecam-core STATIC
+    ../core/rtp_hevc.cpp
+    ../core/rtp_hevc.h
+    ../core/control_parser.cpp
+    ../core/control_parser.h
+    ../core/playout_buffer.cpp
+    ../core/playout_buffer.h
+    ../core/phonecam_client.cpp
+    ../core/phonecam_client.h
+    ../core/discovery.cpp
+    ../core/discovery.h
+    ../core/phonecam_beacon.cpp
+    ../core/phonecam_beacon.h
+    ../core/transport_policy.cpp
+    ../core/transport_policy.h
+  )
+  target_include_directories(phonecam-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../core")
+  if(WIN32)
+    target_link_libraries(phonecam-core PUBLIC ws2_32)
+  endif()
+endif()
+
 set(FFMPEG_ROOT "" CACHE PATH "Path to an LGPL FFmpeg build containing include/ and lib/")
-set(SOFTCAM_ROOT "" CACHE PATH "Path to a built tshino/softcam checkout or dist folder")
-option(PHONECAM_WITH_SOFTCAM "Enable PhoneCam Virtual Camera output through Softcam" ON)
-option(PHONECAM_REQUIRE_SOFTCAM "Fail configuration if Softcam cannot be found" OFF)
+if(NOT FFMPEG_ROOT)
+  if(DEFINED ENV{FFMPEG_ROOT} AND EXISTS "$ENV{FFMPEG_ROOT}")
+    set(FFMPEG_ROOT "$ENV{FFMPEG_ROOT}")
+  elseif(EXISTS "C:/vcpkg/installed/x64-windows")
+    set(FFMPEG_ROOT "C:/vcpkg/installed/x64-windows")
+  endif()
+endif()
 
 find_path(FFMPEG_INCLUDE_DIR libavformat/avformat.h
   PATHS
@@ -21,53 +56,81 @@ find_library(FFMPEG_AVUTIL avutil PATHS "${FFMPEG_ROOT}/lib" "$ENV{FFMPEG_ROOT}/
 find_library(FFMPEG_SWSCALE swscale PATHS "${FFMPEG_ROOT}/lib" "$ENV{FFMPEG_ROOT}/lib")
 
 if(NOT FFMPEG_INCLUDE_DIR OR NOT FFMPEG_AVFORMAT OR NOT FFMPEG_AVCODEC OR NOT FFMPEG_AVUTIL OR NOT FFMPEG_SWSCALE)
-  message(FATAL_ERROR "FFmpeg not found. Set -DFFMPEG_ROOT=C:/path/to/lgpl-ffmpeg")
-endif()
-
-add_executable(phonecam-receiver
-  src/main.cpp
-)
-
-target_include_directories(phonecam-receiver PRIVATE "${FFMPEG_INCLUDE_DIR}")
-target_link_libraries(phonecam-receiver PRIVATE
-  phonecam-core
-  "${FFMPEG_AVFORMAT}"
-  "${FFMPEG_AVCODEC}"
-  "${FFMPEG_AVUTIL}"
-  "${FFMPEG_SWSCALE}"
-)
-
-if(WIN32)
-  target_link_libraries(phonecam-receiver PRIVATE user32 gdi32 ws2_32)
-endif()
-
-if(PHONECAM_WITH_SOFTCAM)
-  find_path(SOFTCAM_INCLUDE_DIR softcam/softcam.h
-    PATHS
-      "${SOFTCAM_ROOT}/dist/include"
-      "${SOFTCAM_ROOT}/src"
-      "$ENV{SOFTCAM_ROOT}/dist/include"
-      "$ENV{SOFTCAM_ROOT}/src"
-  )
-  find_library(SOFTCAM_LIBRARY softcam
-    PATHS
-      "${SOFTCAM_ROOT}/dist/lib/x64"
-      "${SOFTCAM_ROOT}/dist/lib"
-      "$ENV{SOFTCAM_ROOT}/dist/lib/x64"
-      "$ENV{SOFTCAM_ROOT}/dist/lib"
-  )
-
-  if(SOFTCAM_INCLUDE_DIR AND SOFTCAM_LIBRARY)
-    target_compile_definitions(phonecam-receiver PRIVATE PHONECAM_WITH_SOFTCAM=1)
-    target_include_directories(phonecam-receiver PRIVATE "${SOFTCAM_INCLUDE_DIR}")
-    target_link_libraries(phonecam-receiver PRIVATE "${SOFTCAM_LIBRARY}")
-  else()
-    if(PHONECAM_REQUIRE_SOFTCAM)
-      message(FATAL_ERROR "Softcam not found, but PHONECAM_REQUIRE_SOFTCAM=ON. Set -DSOFTCAM_ROOT=... to a built PhoneCam-branded Softcam checkout.")
-    endif()
-    message(WARNING "Softcam not found. Building preview-only receiver. Set -DSOFTCAM_ROOT=... to enable virtual camera output.")
-    target_compile_definitions(phonecam-receiver PRIVATE PHONECAM_WITH_SOFTCAM=0)
-  endif()
+  message(WARNING "FFmpeg not found. Skipping phonecam-receiver build.")
 else()
-  target_compile_definitions(phonecam-receiver PRIVATE PHONECAM_WITH_SOFTCAM=0)
+  # Media Foundation Custom Media Source COM DLL
+  add_library(phonecam-mf-source SHARED
+    src/mf_source_dll.cpp
+    src/virtual_camera_ipc.h
+  )
+  target_link_libraries(phonecam-mf-source PRIVATE mfplat mfuuid shlwapi ole32 oleaut32 user32 advapi32)
+
+  # PhoneCam Receiver Executable
+  add_executable(phonecam-receiver
+    src/main.cpp
+    src/mf_virtual_camera.cpp
+    src/mf_virtual_camera.h
+    src/virtual_camera_ipc.h
+  )
+
+  target_include_directories(phonecam-receiver PRIVATE "${FFMPEG_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../core")
+  target_link_libraries(phonecam-receiver PRIVATE
+    phonecam-core
+    "${FFMPEG_AVFORMAT}"
+    "${FFMPEG_AVCODEC}"
+    "${FFMPEG_AVUTIL}"
+    "${FFMPEG_SWSCALE}"
+  )
+
+  if(WIN32)
+    target_link_libraries(phonecam-receiver PRIVATE user32 gdi32 ws2_32 d3d11 dxgi mfplat mf mfuuid mfreadwrite ole32 oleaut32 shlwapi advapi32)
+    add_dependencies(phonecam-receiver phonecam-mf-source)
+
+    # PhoneCam Camera Verifier (Standalone Out-of-Process Executable)
+    add_executable(phonecam-camera-verifier
+      src/verifier_main.cpp
+      src/mf_virtual_camera.cpp
+      src/mf_virtual_camera.h
+      src/virtual_camera_ipc.h
+    )
+    target_link_libraries(phonecam-camera-verifier PRIVATE user32 gdi32 ws2_32 d3d11 dxgi mfplat mf mfuuid mfreadwrite ole32 oleaut32 shlwapi advapi32)
+
+    # Frame Server Source Compliance Test
+    add_executable(test-source-compliance
+      tests/test_source_compliance.cpp
+    )
+    target_link_libraries(test-source-compliance PRIVATE user32 mfplat mf mfuuid ole32 oleaut32 shlwapi)
+    add_dependencies(test-source-compliance phonecam-mf-source)
+
+    # DirectShow Consumer Verification Test
+    add_executable(test-directshow-consumer
+      tests/test_directshow_consumer.cpp
+    )
+    target_link_libraries(test-directshow-consumer PRIVATE user32 strmiids ole32 oleaut32 shlwapi)
+    add_dependencies(test-directshow-consumer phonecam-mf-source)
+
+    # Standalone IPC test-pattern source (phone-free real-frame pipeline test)
+    add_executable(phonecam-ipc-testsource
+      tests/ipc_test_source.cpp
+      src/virtual_camera_ipc.h
+    )
+    target_link_libraries(phonecam-ipc-testsource PRIVATE advapi32)
+
+    # Capture-engine consumer test: reproduces the real-app capture path (DevProxy)
+    # that fails where SourceReader (verifier) succeeds.
+    add_executable(test-capture-engine
+      tests/test_capture_engine.cpp
+    )
+    target_link_libraries(test-capture-engine PRIVATE mfplat mf mfuuid ole32 oleaut32)
+
+    # Copy FFmpeg runtime DLLs to build directory post-build if directory exists
+    if(EXISTS "${FFMPEG_ROOT}/bin")
+      add_custom_command(TARGET phonecam-receiver POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+          "${FFMPEG_ROOT}/bin"
+          "$<TARGET_FILE_DIR:phonecam-receiver>"
+        COMMENT "Copying FFmpeg runtime DLLs to target binary directory"
+      )
+    endif()
+  endif()
 endif()
