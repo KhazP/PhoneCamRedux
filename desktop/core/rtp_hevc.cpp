@@ -15,6 +15,8 @@ struct RtpView {
   bool marker = false;
   const uint8_t* payload = nullptr;
   size_t payloadLen = 0;
+  uint32_t captureTimestampUs = 0;
+  bool hasCaptureTimestamp = false;
 };
 
 // Parses a 12-byte RTP header, skipping CSRC entries and any header
@@ -35,10 +37,19 @@ bool parseRtp(const uint8_t* data, size_t len, RtpView& view) {
     if (len < headerLen + 4) {
       return false;
     }
-    const size_t extWords = (static_cast<size_t>(data[headerLen + 2]) << 8) | data[headerLen + 3];
+    const size_t extHeaderStart = headerLen;
+    const uint16_t extProfile = (static_cast<uint16_t>(data[extHeaderStart]) << 8) | data[extHeaderStart + 1];
+    const size_t extWords = (static_cast<size_t>(data[extHeaderStart + 2]) << 8) | data[extHeaderStart + 3];
     headerLen += 4 + extWords * 4;
     if (len < headerLen) {
       return false;
+    }
+    if (extWords >= 1) {
+      view.captureTimestampUs = (static_cast<uint32_t>(data[extHeaderStart + 4]) << 24) |
+                                (static_cast<uint32_t>(data[extHeaderStart + 5]) << 16) |
+                                (static_cast<uint32_t>(data[extHeaderStart + 6]) << 8) |
+                                static_cast<uint32_t>(data[extHeaderStart + 7]);
+      view.hasCaptureTimestamp = true;
     }
   }
 
@@ -71,6 +82,10 @@ RtpHevcDepacketizer::RtpHevcDepacketizer(size_t reorderCapacity, uint32_t gapTim
 
 void RtpHevcDepacketizer::setAccessUnitCallback(AccessUnitCallback callback) {
   callback_ = std::move(callback);
+}
+
+void RtpHevcDepacketizer::setAccessUnitCallback(AccessUnitWithTimestampCallback callback) {
+  callbackWithTimestamp_ = std::move(callback);
 }
 
 void RtpHevcDepacketizer::setNackCallback(NackCallback callback) {
@@ -166,6 +181,8 @@ void RtpHevcDepacketizer::feedPacket(const uint8_t* data, size_t len) {
   packet.timestamp = view.timestamp;
   packet.marker = view.marker;
   packet.payload.assign(view.payload, view.payload + view.payloadLen);
+  packet.captureTimestampUs = view.captureTimestampUs;
+  packet.hasCaptureTimestamp = view.hasCaptureTimestamp;
   pending_.emplace(ext, std::move(packet));
   releaseReady();
 }
@@ -223,11 +240,17 @@ void RtpHevcDepacketizer::processPacket(const BufferedPacket& packet, bool conti
     return;
   }
 
-  // A gap in the released sequence breaks any in-progress fragmentation unit.
+  // A gap in the released sequence breaks any in-progress fragmentation unit
+  // and marks the current access unit as corrupted.
   bool fuAborted = false;
-  if (!contiguous && fuActive_) {
-    abortFu();
-    fuAborted = true;
+  if (!contiguous) {
+    auCorrupted_ = true;
+    if (fuActive_) {
+      abortFu();
+      fuAborted = true;
+    } else {
+      auBuffer_.clear();
+    }
   }
 
   // A newer RTP timestamp closes the previous access unit even when its
@@ -238,7 +261,9 @@ void RtpHevcDepacketizer::processPacket(const BufferedPacket& packet, bool conti
   if (!auActive_) {
     auActive_ = true;
     auTimestamp_ = packet.timestamp;
+    auCaptureTimestampUs_ = packet.captureTimestampUs;
     auStarted_ = std::chrono::steady_clock::now();
+    auCorrupted_ = !contiguous;
   }
 
   const uint8_t nalType = (packet.payload[0] >> 1) & 0x3F;
@@ -253,6 +278,7 @@ void RtpHevcDepacketizer::processPacket(const BufferedPacket& packet, bool conti
                             packet.payload[offset + 1];
       offset += 2;
       if (offset + nalLen > packet.payload.size()) {
+        auCorrupted_ = true;
         break;
       }
       appendNal(packet.payload.data() + offset, nalLen);
@@ -290,8 +316,9 @@ void RtpHevcDepacketizer::processFu(const std::vector<uint8_t>& payload, bool al
     fuBuffer_.insert(fuBuffer_.end(), payload.begin() + 3, payload.end());
   } else {
     // Middle/end fragment with no live start fragment: this FU sequence is
-    // unrecoverable. Skip the count when the discontinuity abort above
-    // already accounted for it.
+    // unrecoverable. Mark corrupted and clear auBuffer_.
+    auCorrupted_ = true;
+    auBuffer_.clear();
     if (!alreadyAborted) {
       std::lock_guard<std::mutex> lock(statsMutex_);
       ++stats_.fusDropped;
@@ -310,6 +337,8 @@ void RtpHevcDepacketizer::processFu(const std::vector<uint8_t>& payload, bool al
 }
 
 void RtpHevcDepacketizer::abortFu() {
+  auCorrupted_ = true;
+  auBuffer_.clear();
   if (!fuActive_) {
     return;
   }
@@ -332,13 +361,19 @@ void RtpHevcDepacketizer::emitAccessUnit(bool complete) {
     // An FU spanning an access-unit boundary can never complete.
     abortFu();
   }
-  if (!auBuffer_.empty() && callback_) {
-    callback_(auBuffer_.data(), auBuffer_.size(), auTimestamp_, complete);
+  const bool finalComplete = complete && !auCorrupted_;
+  if (!auBuffer_.empty()) {
+    if (callbackWithTimestamp_) {
+      callbackWithTimestamp_(auBuffer_.data(), auBuffer_.size(), auTimestamp_, finalComplete, auCaptureTimestampUs_);
+    } else if (callback_) {
+      callback_(auBuffer_.data(), auBuffer_.size(), auTimestamp_, finalComplete);
+    }
     std::lock_guard<std::mutex> lock(statsMutex_);
     ++stats_.framesEmitted;
   }
   auBuffer_.clear();
   auActive_ = false;
+  auCorrupted_ = false;
 }
 
 void RtpHevcDepacketizer::flushStaleAccessUnit() {

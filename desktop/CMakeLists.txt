@@ -29,6 +29,10 @@ add_library(phonecam-core STATIC
   core/phonecam_client.h
   core/discovery.cpp
   core/discovery.h
+  core/phonecam_beacon.cpp
+  core/phonecam_beacon.h
+  core/transport_policy.cpp
+  core/transport_policy.h
 )
 
 target_include_directories(phonecam-core PUBLIC
@@ -61,5 +65,10 @@ if(BUILD_TESTING)
     phonecam-core
   )
 
-  add_test(NAME soak-test COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/soak_4k60.sh" --duration 10)
+  if(NOT WIN32)
+    find_program(BASH_EXECUTABLE bash)
+    if(BASH_EXECUTABLE)
+      add_test(NAME soak-test COMMAND ${BASH_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/soak_4k60.sh" --duration 10)
+    endif()
+  endif()
 endif()

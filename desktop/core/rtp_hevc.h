@@ -33,11 +33,14 @@ public:
 
   using AccessUnitCallback =
     std::function<void(const uint8_t* data, size_t len, uint32_t rtpTimestamp, bool completeAu)>;
+  using AccessUnitWithTimestampCallback =
+    std::function<void(const uint8_t* data, size_t len, uint32_t rtpTimestamp, bool completeAu, uint32_t captureTimestampUs)>;
   using NackCallback = std::function<void(const std::vector<uint16_t>& seqs)>;
 
   explicit RtpHevcDepacketizer(size_t reorderCapacity = 1024, uint32_t gapTimeoutPackets = 256);
 
   void setAccessUnitCallback(AccessUnitCallback callback);
+  void setAccessUnitCallback(AccessUnitWithTimestampCallback callback);
   void setNackCallback(NackCallback callback);
 
   // Feed one received UDP datagram. Malformed datagrams are ignored.
@@ -59,6 +62,8 @@ private:
     uint32_t timestamp = 0;
     bool marker = false;
     std::vector<uint8_t> payload;
+    uint32_t captureTimestampUs = 0;
+    bool hasCaptureTimestamp = false;
   };
 
   void releaseReady();
@@ -70,6 +75,7 @@ private:
   void updateJitterLocked(uint32_t timestamp, std::chrono::steady_clock::time_point arrival);
 
   AccessUnitCallback callback_;
+  AccessUnitWithTimestampCallback callbackWithTimestamp_;
   const size_t reorderCapacity_;
   const uint32_t gapTimeoutPackets_;
 
@@ -84,7 +90,9 @@ private:
   // Current access unit under assembly.
   std::vector<uint8_t> auBuffer_;
   bool auActive_ = false;
+  bool auCorrupted_ = false;
   uint32_t auTimestamp_ = 0;
+  uint32_t auCaptureTimestampUs_ = 0;
   std::chrono::steady_clock::time_point auStarted_{};
 
   // Fragmentation unit (type 49) reassembly state.

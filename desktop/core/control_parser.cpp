@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <cmath>
 #include <functional>
+#include <algorithm>
 
 namespace phonecam {
 
@@ -175,8 +176,91 @@ ControlMessage parseControlMessage(const std::string& jsonStr) {
 
     if (root["loss_fraction"].isNumber()) msg.lossFraction = root["loss_fraction"].numVal;
     if (root["jitter_ms"].isNumber()) msg.jitterMs = root["jitter_ms"].numVal;
+    if (root["seq"].isNumber()) msg.feedbackSeq = static_cast<uint32_t>(root["seq"].numVal);
+    if (root["nack_rate"].isNumber()) msg.nackRate = root["nack_rate"].numVal;
+    if (root["rtt_ms"].isNumber()) msg.rttMs = root["rtt_ms"].numVal;
+    if (root["arrival_delta_ms"].isNumber()) msg.arrivalDeltaMs = root["arrival_delta_ms"].numVal;
+    if (root["congestion_state"].isString()) msg.congestionState = root["congestion_state"].strVal;
+    if (root["timestamp_echo"].isNumber()) msg.timestampEcho = static_cast<uint32_t>(root["timestamp_echo"].numVal);
+    if (root["timestamp"].isNumber()) msg.timestamp = static_cast<uint64_t>(root["timestamp"].numVal);
 
     return msg;
+}
+
+uint32_t calculateCrc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFF;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = -(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB88320 & mask);
+        }
+    }
+    return ~crc;
+}
+
+bool parseBinaryFeedback(const uint8_t* data, size_t len, ControlMessage& msg) {
+    if (!data || len != 32) return false;
+    if (data[0] != 'F' || data[1] != 'B' || data[2] != 0x01 || data[3] != 0x01) {
+        return false;
+    }
+
+    uint32_t computedCrc = calculateCrc32(data, 28);
+    uint32_t packetCrc = (static_cast<uint32_t>(data[28]) << 24) |
+                         (static_cast<uint32_t>(data[29]) << 16) |
+                         (static_cast<uint32_t>(data[30]) << 8) |
+                         static_cast<uint32_t>(data[31]);
+    if (computedCrc != packetCrc) {
+        return false;
+    }
+
+    msg.isBinaryFeedback = true;
+    msg.version = "1.1";
+    msg.type = "feedback";
+    msg.feedbackSeq = (static_cast<uint32_t>(data[4]) << 24) |
+                       (static_cast<uint32_t>(data[5]) << 16) |
+                       (static_cast<uint32_t>(data[6]) << 8) |
+                       static_cast<uint32_t>(data[7]);
+
+    uint16_t lossQ16 = (static_cast<uint16_t>(data[8]) << 8) | data[9];
+    msg.lossFraction = lossQ16 / 65535.0;
+
+    msg.nackCount = (static_cast<uint16_t>(data[10]) << 8) | data[11];
+    msg.nackRate = static_cast<double>(msg.nackCount);
+
+    uint32_t jitterFixed = (static_cast<uint32_t>(data[12]) << 24) |
+                           (static_cast<uint32_t>(data[13]) << 16) |
+                           (static_cast<uint32_t>(data[14]) << 8) |
+                           static_cast<uint32_t>(data[15]);
+    msg.jitterMs = jitterFixed / 65536.0;
+
+    uint32_t rttFixed = (static_cast<uint32_t>(data[16]) << 24) |
+                        (static_cast<uint32_t>(data[17]) << 16) |
+                        (static_cast<uint32_t>(data[18]) << 8) |
+                        static_cast<uint32_t>(data[19]);
+    msg.rttMs = rttFixed / 65536.0;
+
+    int32_t deltaFixed = static_cast<int32_t>(
+        (static_cast<uint32_t>(data[20]) << 24) |
+        (static_cast<uint32_t>(data[21]) << 16) |
+        (static_cast<uint32_t>(data[22]) << 8) |
+        static_cast<uint32_t>(data[23])
+    );
+    msg.arrivalDeltaMs = deltaFixed / 65536.0;
+
+    if (msg.arrivalDeltaMs > 15.0) {
+        msg.congestionState = "overuse";
+    } else if (msg.arrivalDeltaMs < -15.0) {
+        msg.congestionState = "underuse";
+    } else {
+        msg.congestionState = "normal";
+    }
+
+    msg.timestampEcho = (static_cast<uint32_t>(data[24]) << 24) |
+                        (static_cast<uint32_t>(data[25]) << 16) |
+                        (static_cast<uint32_t>(data[26]) << 8) |
+                        static_cast<uint32_t>(data[27]);
+    return true;
 }
 
 std::string makeConnectMessage(int width, int height, int fps, const std::string& transport, int streamPort) {
@@ -195,8 +279,24 @@ std::string makeStopMessage() {
     return "{\"version\":\"1.0\",\"type\":\"stop\"}";
 }
 
-std::string makePingMessage() {
-    return "{\"version\":\"1.0\",\"type\":\"ping\"}";
+std::string makePingMessage(uint64_t timestamp) {
+    std::stringstream ss;
+    ss << "{\"version\":\"1.0\",\"type\":\"ping\"";
+    if (timestamp > 0) {
+        ss << ",\"timestamp\":" << timestamp;
+    }
+    ss << "}";
+    return ss.str();
+}
+
+std::string makePongMessage(uint64_t timestamp) {
+    std::stringstream ss;
+    ss << "{\"version\":\"1.0\",\"type\":\"pong\"";
+    if (timestamp > 0) {
+        ss << ",\"timestamp\":" << timestamp;
+    }
+    ss << "}";
+    return ss.str();
 }
 
 std::string makeNackMessage(const std::vector<uint16_t>& seqs) {
@@ -219,6 +319,73 @@ std::string makeFeedbackMessage(double lossFraction, double jitterMs) {
     ss << "{\"version\":\"1.0\",\"type\":\"feedback\",\"loss_fraction\":" << lossFraction
        << ",\"jitter_ms\":" << jitterMs << "}";
     return ss.str();
+}
+
+std::string makeFeedbackMessageV11(double lossFraction, double jitterMs, double nackRate, double rttMs,
+                                   double arrivalDeltaMs, const std::string& congestionState,
+                                   uint32_t timestampEcho, uint32_t seq) {
+    std::stringstream ss;
+    ss << "{\"version\":\"1.1\",\"type\":\"feedback\",\"seq\":" << seq
+       << ",\"loss_fraction\":" << lossFraction
+       << ",\"jitter_ms\":" << jitterMs
+       << ",\"nack_rate\":" << nackRate
+       << ",\"rtt_ms\":" << rttMs
+       << ",\"arrival_delta_ms\":" << arrivalDeltaMs
+       << ",\"congestion_state\":\"" << congestionState << "\""
+       << ",\"timestamp_echo\":" << timestampEcho << "}";
+    return ss.str();
+}
+
+std::vector<uint8_t> makeBinaryFeedback(uint32_t seq, double lossFraction, uint16_t nackCount, double jitterMs,
+                                         double rttMs, double arrivalDeltaMs, uint32_t timestampEcho) {
+    std::vector<uint8_t> pkt(32, 0);
+    pkt[0] = 'F';
+    pkt[1] = 'B';
+    pkt[2] = 0x01;
+    pkt[3] = 0x01;
+
+    pkt[4] = (seq >> 24) & 0xFF;
+    pkt[5] = (seq >> 16) & 0xFF;
+    pkt[6] = (seq >> 8) & 0xFF;
+    pkt[7] = seq & 0xFF;
+
+    uint16_t lossQ16 = static_cast<uint16_t>(std::clamp(lossFraction, 0.0, 1.0) * 65535.0);
+    pkt[8] = (lossQ16 >> 8) & 0xFF;
+    pkt[9] = lossQ16 & 0xFF;
+
+    pkt[10] = (nackCount >> 8) & 0xFF;
+    pkt[11] = nackCount & 0xFF;
+
+    uint32_t jitterFixed = static_cast<uint32_t>(jitterMs * 65536.0);
+    pkt[12] = (jitterFixed >> 24) & 0xFF;
+    pkt[13] = (jitterFixed >> 16) & 0xFF;
+    pkt[14] = (jitterFixed >> 8) & 0xFF;
+    pkt[15] = jitterFixed & 0xFF;
+
+    uint32_t rttFixed = static_cast<uint32_t>(rttMs * 65536.0);
+    pkt[16] = (rttFixed >> 24) & 0xFF;
+    pkt[17] = (rttFixed >> 16) & 0xFF;
+    pkt[18] = (rttFixed >> 8) & 0xFF;
+    pkt[19] = rttFixed & 0xFF;
+
+    int32_t deltaFixed = static_cast<int32_t>(arrivalDeltaMs * 65536.0);
+    pkt[20] = (deltaFixed >> 24) & 0xFF;
+    pkt[21] = (deltaFixed >> 16) & 0xFF;
+    pkt[22] = (deltaFixed >> 8) & 0xFF;
+    pkt[23] = deltaFixed & 0xFF;
+
+    pkt[24] = (timestampEcho >> 24) & 0xFF;
+    pkt[25] = (timestampEcho >> 16) & 0xFF;
+    pkt[26] = (timestampEcho >> 8) & 0xFF;
+    pkt[27] = timestampEcho & 0xFF;
+
+    uint32_t crc = calculateCrc32(pkt.data(), 28);
+    pkt[28] = (crc >> 24) & 0xFF;
+    pkt[29] = (crc >> 16) & 0xFF;
+    pkt[30] = (crc >> 8) & 0xFF;
+    pkt[31] = crc & 0xFF;
+
+    return pkt;
 }
 
 } // namespace phonecam
