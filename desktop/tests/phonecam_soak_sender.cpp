@@ -11,10 +11,27 @@
 #include <random>
 #include <cstring>
 #include <cstdint>
+#include <queue>
+#include <condition_variable>
+#include <algorithm>
+#if defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+using socket_t = SOCKET;
+#define INVALID_SOCKET_VAL INVALID_SOCKET
+#define close closesocket
+typedef int socklen_t;
+#else
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+using socket_t = int;
+#define INVALID_SOCKET_VAL -1
+#endif
 
 struct NalUnit {
     std::vector<uint8_t> data;
@@ -172,19 +189,117 @@ int gTargetMediaPort = 5004;
 
 std::mutex gHistoryMutex;
 std::vector<std::vector<uint8_t>> gHistoryBuffer(65536);
-int gMediaSocket = -1;
+socket_t gMediaSocket = INVALID_SOCKET_VAL;
 
 #include <errno.h>
 
+struct DelayedPacket {
+    std::chrono::steady_clock::time_point sendTime;
+    std::vector<uint8_t> data;
+    sockaddr_in dest;
+};
+
+struct DelayedPacketCompare {
+    bool operator()(const DelayedPacket& a, const DelayedPacket& b) const {
+        return a.sendTime > b.sendTime; // Min-heap: earliest sendTime at top
+    }
+};
+
+std::priority_queue<DelayedPacket, std::vector<DelayedPacket>, DelayedPacketCompare> gJitterQueue;
+std::mutex gJitterMutex;
+std::condition_variable gJitterCv;
+std::atomic<bool> gTxThreadRunning{false};
+
+std::mutex gBwMutex;
+std::chrono::steady_clock::time_point gBwLastRefill;
+double gBwTokens = 0.0;
+bool gBwInitialized = false;
+
+void sendPacketWithRateLimit(const std::vector<uint8_t>& packet, const sockaddr_in& dest, double bwCapMbps) {
+    if (bwCapMbps > 0.0) {
+        std::lock_guard<std::mutex> lock(gBwMutex);
+        double bytesPerSec = (bwCapMbps * 1000000.0) / 8.0;
+        double capacityBytes = std::max(65536.0, bytesPerSec * 0.05); // 50ms burst allowance or min 64KB
+        
+        auto now = std::chrono::steady_clock::now();
+        if (!gBwInitialized) {
+            gBwTokens = capacityBytes;
+            gBwLastRefill = now;
+            gBwInitialized = true;
+        } else {
+            double elapsedSec = std::chrono::duration<double>(now - gBwLastRefill).count();
+            gBwLastRefill = now;
+            gBwTokens = std::min(capacityBytes, gBwTokens + elapsedSec * bytesPerSec);
+        }
+        
+        double pktLen = static_cast<double>(packet.size());
+        if (gBwTokens < pktLen) {
+            double neededTokens = pktLen - gBwTokens;
+            double waitSec = neededTokens / bytesPerSec;
+            if (waitSec > 0.0) {
+                std::this_thread::sleep_for(std::chrono::duration<double>(waitSec));
+                now = std::chrono::steady_clock::now();
+                double elapsedSec = std::chrono::duration<double>(now - gBwLastRefill).count();
+                gBwLastRefill = now;
+                gBwTokens = std::min(capacityBytes, gBwTokens + elapsedSec * bytesPerSec);
+            }
+        }
+        gBwTokens -= pktLen;
+    }
+    
+    sendto(gMediaSocket, (const char*)packet.data(), (int)packet.size(), 0, (const sockaddr*)&dest, sizeof(dest));
+}
+
+void txThreadFunc(double bwCapMbps) {
+    while (gTxThreadRunning || !gJitterQueue.empty()) {
+        DelayedPacket pkt;
+        bool hasPacket = false;
+        {
+            std::unique_lock<std::mutex> lock(gJitterMutex);
+            if (gJitterQueue.empty()) {
+                if (!gTxThreadRunning) break;
+                gJitterCv.wait(lock, []{ return !gJitterQueue.empty() || !gTxThreadRunning; });
+            }
+            if (gJitterQueue.empty()) {
+                if (!gTxThreadRunning) break;
+                continue;
+            }
+            auto now = std::chrono::steady_clock::now();
+            auto topTime = gJitterQueue.top().sendTime;
+            if (now >= topTime) {
+                pkt = std::move(const_cast<DelayedPacket&>(gJitterQueue.top()));
+                gJitterQueue.pop();
+                hasPacket = true;
+            } else {
+                gJitterCv.wait_until(lock, topTime);
+            }
+        }
+        if (hasPacket) {
+            sendPacketWithRateLimit(pkt.data, pkt.dest, bwCapMbps);
+        }
+    }
+}
+
+void printUsage(const char* progName) {
+    std::cout << "Usage: " << progName << " --file <path.hevc> [options]\n"
+              << "Options:\n"
+              << "  --inject-loss <pct>                  Uniform random packet loss percentage (0-100)\n"
+              << "  --jitter-ms <ms>                     Max random jitter delay in ms (e.g. 30)\n"
+              << "  --reorder-pct <pct>                  Packet reordering percentage (0-100)\n"
+              << "  --burst-loss <interval_ms,dur_ms>    Periodic burst loss outage (e.g. 5000,200)\n"
+              << "  --bw-cap-mbps <mbps>                 Bandwidth cap in Mbps (e.g. 15.0)\n"
+              << std::flush;
+}
+
 void controlThreadFunc() {
-    int controlSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (controlSock < 0) {
-        std::cerr << "Failed to create control socket: " << strerror(errno) << "\n";
+    socket_t controlSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (controlSock == INVALID_SOCKET_VAL) {
+        std::cerr << "Failed to create control socket\n";
         return;
     }
     
     int reuse = 1;
-    setsockopt(controlSock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    setsockopt(controlSock, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
     
     sockaddr_in localCtrl{};
     localCtrl.sin_family = AF_INET;
@@ -192,7 +307,7 @@ void controlThreadFunc() {
     localCtrl.sin_port = htons(47822);
     
     if (bind(controlSock, (sockaddr*)&localCtrl, sizeof(localCtrl)) < 0) {
-        std::cerr << "Failed to bind control socket to port 47822: " << strerror(errno) << "\n";
+        std::cerr << "Failed to bind control socket to port 47822\n";
         close(controlSock);
         return;
     }
@@ -239,8 +354,8 @@ void controlThreadFunc() {
             inet_pton(AF_INET, gTargetHost.c_str(), &mediaDest.sin_addr);
             
             for (auto seq : msg.seqs) {
-                if (seq < gHistoryBuffer.size() && !gHistoryBuffer[seq].empty() && gMediaSocket >= 0) {
-                    sendto(gMediaSocket, gHistoryBuffer[seq].data(), gHistoryBuffer[seq].size(), 0, (sockaddr*)&mediaDest, sizeof(mediaDest));
+                if (seq < gHistoryBuffer.size() && !gHistoryBuffer[seq].empty() && gMediaSocket != INVALID_SOCKET_VAL) {
+                    sendto(gMediaSocket, (const char*)gHistoryBuffer[seq].data(), (int)gHistoryBuffer[seq].size(), 0, (sockaddr*)&mediaDest, sizeof(mediaDest));
                 }
             }
         } else if (msg.type == "pli") {
@@ -252,8 +367,21 @@ void controlThreadFunc() {
 }
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    WSADATA wsaData;
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+        std::cerr << "WSAStartup failed\n";
+        return 1;
+    }
+#endif
+
     std::string hevcPath = "";
     double lossPct = 0.0;
+    double jitterMs = 0.0;
+    double reorderPct = 0.0;
+    uint64_t burstIntervalMs = 0;
+    uint64_t burstDurationMs = 0;
+    double bwCapMbps = 0.0;
     
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -261,17 +389,49 @@ int main(int argc, char** argv) {
             hevcPath = argv[++i];
         } else if (arg == "--inject-loss" && i + 1 < argc) {
             lossPct = std::stod(argv[++i]);
+        } else if (arg == "--jitter-ms" && i + 1 < argc) {
+            jitterMs = std::stod(argv[++i]);
+        } else if (arg == "--reorder-pct" && i + 1 < argc) {
+            reorderPct = std::stod(argv[++i]);
+        } else if (arg == "--burst-loss" && i + 1 < argc) {
+            std::string val = argv[++i];
+            size_t comma = val.find(',');
+            if (comma != std::string::npos) {
+                burstIntervalMs = std::stoull(val.substr(0, comma));
+                burstDurationMs = std::stoull(val.substr(comma + 1));
+            } else {
+                std::cerr << "Invalid format for --burst-loss. Expected <interval_ms,duration_ms>\n";
+                printUsage(argv[0]);
+#if defined(_WIN32)
+                WSACleanup();
+#endif
+                return 1;
+            }
+        } else if (arg == "--bw-cap-mbps" && i + 1 < argc) {
+            bwCapMbps = std::stod(argv[++i]);
+        } else if (arg == "--help" || arg == "-h") {
+            printUsage(argv[0]);
+#if defined(_WIN32)
+            WSACleanup();
+#endif
+            return 0;
         }
     }
     
     if (hevcPath.empty()) {
-        std::cerr << "Usage: phonecam-soak-sender --file <path.hevc> [--inject-loss <pct>]\n" << std::flush;
+        printUsage(argv[0]);
+#if defined(_WIN32)
+        WSACleanup();
+#endif
         return 1;
     }
     
     gMediaSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (gMediaSocket < 0) {
+    if (gMediaSocket == INVALID_SOCKET_VAL) {
         std::cerr << "Failed to create media socket\n" << std::flush;
+#if defined(_WIN32)
+        WSACleanup();
+#endif
         return 1;
     }
     
@@ -285,14 +445,19 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to parse: " << e.what() << "\n" << std::flush;
         gControlRunning = false;
         // wake control thread
-        int dummySock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        sockaddr_in localCtrl{};
-        localCtrl.sin_family = AF_INET;
-        inet_pton(AF_INET, "127.0.0.1", &localCtrl.sin_addr);
-        localCtrl.sin_port = htons(47822);
-        sendto(dummySock, "exit", 4, 0, (sockaddr*)&localCtrl, sizeof(localCtrl));
-        close(dummySock);
+        socket_t dummySock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (dummySock != INVALID_SOCKET_VAL) {
+            sockaddr_in localCtrl{};
+            localCtrl.sin_family = AF_INET;
+            inet_pton(AF_INET, "127.0.0.1", &localCtrl.sin_addr);
+            localCtrl.sin_port = htons(47822);
+            sendto(dummySock, "exit", 4, 0, (sockaddr*)&localCtrl, sizeof(localCtrl));
+            close(dummySock);
+        }
         if (controlThread.joinable()) controlThread.join();
+#if defined(_WIN32)
+        WSACleanup();
+#endif
         return 1;
     }
     
@@ -301,14 +466,19 @@ int main(int argc, char** argv) {
         std::cerr << "No valid frames found in file.\n" << std::flush;
         gControlRunning = false;
         // wake control thread
-        int dummySock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        sockaddr_in localCtrl{};
-        localCtrl.sin_family = AF_INET;
-        inet_pton(AF_INET, "127.0.0.1", &localCtrl.sin_addr);
-        localCtrl.sin_port = htons(47822);
-        sendto(dummySock, "exit", 4, 0, (sockaddr*)&localCtrl, sizeof(localCtrl));
-        close(dummySock);
+        socket_t dummySock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (dummySock != INVALID_SOCKET_VAL) {
+            sockaddr_in localCtrl{};
+            localCtrl.sin_family = AF_INET;
+            inet_pton(AF_INET, "127.0.0.1", &localCtrl.sin_addr);
+            localCtrl.sin_port = htons(47822);
+            sendto(dummySock, "exit", 4, 0, (sockaddr*)&localCtrl, sizeof(localCtrl));
+            close(dummySock);
+        }
         if (controlThread.joinable()) controlThread.join();
+#if defined(_WIN32)
+        WSACleanup();
+#endif
         return 1;
     }
     
@@ -320,7 +490,13 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     
-    std::cout << "Starting streaming loop at 60 fps with " << lossPct << "% injected loss...\n";
+    std::cout << "Starting streaming loop at 60 fps with hostile network settings:\n"
+              << "  - Uniform Loss:   " << lossPct << "%\n"
+              << "  - Jitter:         " << jitterMs << " ms max\n"
+              << "  - Reordering:     " << reorderPct << "%\n"
+              << "  - Burst Loss:     " << burstIntervalMs << " ms interval, " << burstDurationMs << " ms duration\n"
+              << "  - Bandwidth Cap:  " << bwCapMbps << " Mbps\n"
+              << std::flush;
     
     sockaddr_in mediaDest{};
     mediaDest.sin_family = AF_INET;
@@ -333,6 +509,62 @@ int main(int argc, char** argv) {
     
     auto frameInterval = std::chrono::microseconds(16666); // ~60 fps
     auto nextFrameTime = std::chrono::steady_clock::now();
+    auto streamStartTime = std::chrono::steady_clock::now();
+    
+    std::thread txThread;
+    if (jitterMs > 0.0) {
+        gTxThreadRunning = true;
+        txThread = std::thread(txThreadFunc, bwCapMbps);
+    }
+    
+    std::vector<uint8_t> heldReorderPacket;
+    
+    auto processAndSendPacket = [&](const std::vector<uint8_t>& packet) {
+        uint16_t packetSeq = (packet[2] << 8) | packet[3];
+        {
+            std::lock_guard<std::mutex> lock(gHistoryMutex);
+            gHistoryBuffer[packetSeq] = packet;
+        }
+        
+        // 1. Burst Loss Outage Check
+        if (burstIntervalMs > 0 && burstDurationMs > 0) {
+            auto now = std::chrono::steady_clock::now();
+            uint64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - streamStartTime).count();
+            uint64_t cyclePos = elapsedMs % burstIntervalMs;
+            if (cyclePos < burstDurationMs) {
+                // Outage: drop packet
+                return;
+            }
+        }
+        
+        // 2. Uniform Random Loss Check
+        if (lossPct > 0.0) {
+            double roll = distribution(generator);
+            if (roll < lossPct) {
+                // Drop packet
+                return;
+            }
+        }
+        
+        // 3. Jitter Delay Queue vs Direct Send
+        if (jitterMs > 0.0) {
+            std::uniform_real_distribution<double> jitterDist(0.0, jitterMs);
+            double delayMs = jitterDist(generator);
+            auto sendTime = std::chrono::steady_clock::now() + std::chrono::microseconds(static_cast<int64_t>(delayMs * 1000.0));
+            
+            DelayedPacket dp{sendTime, packet, mediaDest};
+            {
+                std::lock_guard<std::mutex> lock(gJitterMutex);
+                bool isNewTop = gJitterQueue.empty() || (sendTime < gJitterQueue.top().sendTime);
+                gJitterQueue.push(std::move(dp));
+                if (isNewTop) {
+                    gJitterCv.notify_one();
+                }
+            }
+        } else {
+            sendPacketWithRateLimit(packet, mediaDest, bwCapMbps);
+        }
+    };
     
     while (gStreamingStarted) {
         const auto& frame = frames[frameIndex];
@@ -351,22 +583,17 @@ int main(int argc, char** argv) {
             }
         }
         
-        // Send packets
+        // Send packets with optional reordering
         for (const auto& packet : framePackets) {
-            uint16_t packetSeq = (packet[2] << 8) | packet[3];
-            {
-                std::lock_guard<std::mutex> lock(gHistoryMutex);
-                gHistoryBuffer[packetSeq] = packet;
+            if (!heldReorderPacket.empty()) {
+                processAndSendPacket(packet);
+                processAndSendPacket(heldReorderPacket);
+                heldReorderPacket.clear();
+            } else if (reorderPct > 0.0 && distribution(generator) < reorderPct) {
+                heldReorderPacket = packet;
+            } else {
+                processAndSendPacket(packet);
             }
-            
-            // Random loss injection
-            double roll = distribution(generator);
-            if (lossPct > 0.0 && roll < lossPct) {
-                // Drop packet
-                continue;
-            }
-            
-            sendto(gMediaSocket, packet.data(), packet.size(), 0, (sockaddr*)&mediaDest, sizeof(mediaDest));
         }
         
         // Advance counters
@@ -378,23 +605,41 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_until(nextFrameTime);
     }
     
+    if (!heldReorderPacket.empty()) {
+        processAndSendPacket(heldReorderPacket);
+        heldReorderPacket.clear();
+    }
+    
+    if (jitterMs > 0.0) {
+        gTxThreadRunning = false;
+        gJitterCv.notify_all();
+        if (txThread.joinable()) {
+            txThread.join();
+        }
+    }
+    
     std::cout << "Streaming finished.\n";
     
     gControlRunning = false;
     // Wake control recvfrom by closing the socket or letting it timeout
     // In our case we can close it from main or just join
-    int dummySock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    sockaddr_in localCtrl{};
-    localCtrl.sin_family = AF_INET;
-    inet_pton(AF_INET, "127.0.0.1", &localCtrl.sin_addr);
-    localCtrl.sin_port = htons(47822);
-    sendto(dummySock, "exit", 4, 0, (sockaddr*)&localCtrl, sizeof(localCtrl));
-    close(dummySock);
+    socket_t dummySock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (dummySock != INVALID_SOCKET_VAL) {
+        sockaddr_in localCtrl{};
+        localCtrl.sin_family = AF_INET;
+        inet_pton(AF_INET, "127.0.0.1", &localCtrl.sin_addr);
+        localCtrl.sin_port = htons(47822);
+        sendto(dummySock, "exit", 4, 0, (sockaddr*)&localCtrl, sizeof(localCtrl));
+        close(dummySock);
+    }
     
     if (controlThread.joinable()) {
         controlThread.join();
     }
     
     close(gMediaSocket);
+#if defined(_WIN32)
+    WSACleanup();
+#endif
     return 0;
 }
