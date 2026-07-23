@@ -22,10 +22,10 @@ class RtpHevcPacketizerTest {
     }
 
     @Test
-    fun splitAnnexBHandlesFourByteStartCodesAndTrailingZeros() {
+    fun splitAnnexBHandlesFourByteStartCodesAndPreservesTrailingZeros() {
         val a = nal(33, 6)
-        val b = nal(19, 9)
-        val buffer = byteArrayOf(0, 0, 0, 1) + a + byteArrayOf(0, 0, 0, 1) + b + byteArrayOf(0, 0, 0)
+        val b = nal(19, 9) + byteArrayOf(0, 0, 0)
+        val buffer = byteArrayOf(0, 0, 0, 1) + a + byteArrayOf(0, 0, 0, 1) + b
 
         val nals = RtpHevcPacketizer.splitAnnexB(buffer)
 
@@ -41,7 +41,7 @@ class RtpHevcPacketizerTest {
         val nals = RtpHevcPacketizer.splitAnnexB(buffer)
 
         assertEquals(1, nals.size)
-        assertArrayEquals(byteArrayOf(0x26, 0x01, 0x11, 0x22), nals[0])
+        assertArrayEquals(buffer, nals[0])
     }
 
     @Test
@@ -56,12 +56,12 @@ class RtpHevcPacketizerTest {
         val packetizer = RtpHevcPacketizer()
         val nal = nal(19, 10)
 
-        val packets = packetizer.packetize(annexB(nal), ptsUs = 0L)
+        val packets = packetizer.packetize(annexB(nal), ptsUs = 1000L)
 
         assertEquals(1, packets.size)
         val packet = packets[0]
         assertEquals(RtpHevcPacketizer.RTP_HEADER_SIZE + nal.size, packet.size)
-        assertEquals(0x80.toByte(), packet[0]) // V=2
+        assertEquals(0x80.toByte(), packet[0]) // V=2, X=0 standard 12-byte RTP header
         assertEquals(RtpHevcPacketizer.PAYLOAD_TYPE, packet[1].toInt() and 0x7F)
         assertTrue(packet[1].toInt() and 0x80 != 0) // marker on last packet of AU
         assertEquals(0x1F, packet[2].toInt() and 0xFF) // initial sequence number
@@ -189,12 +189,45 @@ class RtpHevcPacketizerTest {
         assertArrayEquals(packets[0], retrieved)
     }
 
+    @Test
+    fun testNegativeSeqHistoryLookupDoesNotCrash() {
+        val packetizer = RtpHevcPacketizer()
+        val nal = nal(19, 10)
+        val packets = packetizer.packetize(annexB(nal), ptsUs = 0L)
+        val firstSeq = ((packets[0][2].toInt() and 0xFF) shl 8) or (packets[0][3].toInt() and 0xFF)
+        
+        // Negative lookup should safely map modulo 4096
+        val negativeSeq = firstSeq - 4096
+        val packet = packetizer.getPacket(negativeSeq)
+        // Since sequence number stored is firstSeq, looking up (firstSeq - 4096) returns null because packetSeq != negativeSeq
+        assertEquals(null, packet)
+    }
+
+    @Test
+    fun testSecondaryPpsIsPreserved() {
+        val packetizer = RtpHevcPacketizer()
+        val vps = nal(32, 8)
+        val sps = nal(33, 8)
+        val pps0 = nal(34, 8).also { it[2] = 0x00 }
+        val pps1 = nal(34, 8).also { it[2] = 0x01 } // distinct PPS byte
+        val slice = nal(19, 12)
+
+        val packets = packetizer.packetize(annexB(vps, sps, pps0, pps1, slice), ptsUs = 0L)
+
+        assertEquals(5, packets.size)
+        assertArrayEquals(vps, packets[0].copyOfRange(12, packets[0].size))
+        assertArrayEquals(sps, packets[1].copyOfRange(12, packets[1].size))
+        assertArrayEquals(pps0, packets[2].copyOfRange(12, packets[2].size))
+        assertArrayEquals(pps1, packets[3].copyOfRange(12, packets[3].size))
+        assertArrayEquals(slice, packets[4].copyOfRange(12, packets[4].size))
+    }
+
     private fun hexToBytes(hex: String): ByteArray {
-        val s = hex.trim().replace("\\s".toRegex(), "")
+        val s = hex.replace("[^0-9a-fA-F]".toRegex(), "")
         val len = s.length
         val data = ByteArray(len / 2)
         var i = 0
-        while (i < len) {
+        while (i + 1 < len) {
             data[i / 2] = ((Character.digit(s[i], 16) shl 4) + Character.digit(s[i + 1], 16)).toByte()
             i += 2
         }
@@ -206,7 +239,11 @@ class RtpHevcPacketizerTest {
         while (currentDir != null) {
             val targetFile = java.io.File(currentDir, path)
             if (targetFile.exists()) {
-                return hexToBytes(targetFile.readText())
+                val text = targetFile.readText().trim()
+                if (text.startsWith("{")) {
+                    return text.toByteArray(Charsets.UTF_8)
+                }
+                return hexToBytes(text)
             }
             currentDir = currentDir.parentFile
         }
@@ -293,6 +330,58 @@ class RtpHevcPacketizerTest {
         assertTrue(fuHdr and 0x40 != 0) // End bit set
         assertEquals(19, fuHdr and 0x3F) // original NAL unit type 19
     }
+
+    @Test
+    fun testR1ConformanceRtpTimestampExt() {
+        val bytes = readHexFile("docs/protocol-vectors/rtp_timestamp_ext.hex")
+        assertTrue(bytes.size >= 20)
+        assertEquals(0x90.toByte(), bytes[0]) // V=2, X=1 (Extension bit set)
+        assertEquals(96, bytes[1].toInt() and 0x7F) // PT=96
+        
+        val seq = ((bytes[2].toInt() and 0xFF) shl 8) or (bytes[3].toInt() and 0xFF)
+        assertEquals(8000, seq)
+        
+        // Extension profile BEDE
+        val prof = ((bytes[12].toInt() and 0xFF) shl 8) or (bytes[13].toInt() and 0xFF)
+        assertEquals(0xBEDE, prof)
+        
+        // Extension length = 1 word
+        val len = ((bytes[14].toInt() and 0xFF) shl 8) or (bytes[15].toInt() and 0xFF)
+        assertEquals(1, len)
+        
+        // Element header 0x13 (ID=1, L=3 -> 4 bytes)
+        assertEquals(0x13.toByte(), bytes[16])
+    }
+
+    @Test
+    fun testR1ConformanceFeedbackBinarySpec() {
+        val bytes = readHexFile("docs/protocol-vectors/feedback_binary_spec.hex")
+        assertEquals(32, bytes.size)
+        assertEquals('F'.code.toByte(), bytes[0])
+        assertEquals('B'.code.toByte(), bytes[1])
+        assertEquals(1, bytes[2].toInt()) // Version
+        assertEquals(1, bytes[3].toInt()) // Type
+    }
+
+    @Test
+    fun testR1ConformanceFeedbackExtendedJson() {
+        val bytes = readHexFile("docs/protocol-vectors/feedback_extended_json.hex")
+        val jsonStr = String(bytes, Charsets.UTF_8)
+        assertTrue(jsonStr.contains("\"version\":\"1.1\""))
+        assertTrue(jsonStr.contains("\"type\":\"feedback\""))
+        assertTrue(jsonStr.contains("\"congestion_state\":\"normal\""))
+    }
+
+    @Test
+    fun testR1ConformanceLadder1080p30Connect() {
+        val bytes = readHexFile("docs/protocol-vectors/ladder_1080p30_connect.hex")
+        val jsonStr = String(bytes, Charsets.UTF_8)
+        assertTrue(jsonStr.contains("\"type\":\"connect\""))
+        assertTrue(jsonStr.contains("\"width\":1920"))
+        assertTrue(jsonStr.contains("\"height\":1080"))
+        assertTrue(jsonStr.contains("\"fps\":30"))
+    }
+
 
     /** Builds a HEVC NAL unit (2-byte header + patterned payload, no zeros at the end). */
     private fun nal(type: Int, size: Int): ByteArray {

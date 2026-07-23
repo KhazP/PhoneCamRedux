@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.util.Range
+import android.util.Size
 import android.view.Surface
 import java.util.concurrent.Executor
 
@@ -94,10 +95,14 @@ class Camera2Pipeline(context: Context) {
     @Synchronized
     fun close() {
         active = false
-        try {
-            captureSession?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "Session close failed", e)
+        // A constrained high-speed session MUST have its repeating burst stopped and
+        // in-flight captures aborted BEFORE close(); tearing it down with an active
+        // setRepeatingBurst wedges the camera HAL (Camera2 -110 timeout on the next
+        // open). Each step is guarded because the session may already be half-dead.
+        captureSession?.let { s ->
+            try { s.stopRepeating() } catch (e: Exception) { Log.w(TAG, "stopRepeating failed", e) }
+            try { s.abortCaptures() } catch (e: Exception) { Log.w(TAG, "abortCaptures failed", e) }
+            try { s.close() } catch (e: Exception) { Log.w(TAG, "Session close failed", e) }
         }
         captureSession = null
         try {
@@ -117,10 +122,47 @@ class Camera2Pipeline(context: Context) {
 
     private fun createSession(device: CameraDevice, ladder: Ladder, surface: Surface, cameraHandler: Handler) {
         try {
+            val characteristics = cameraManager?.getCameraCharacteristics(device.id)
+            val availableFpsRanges = characteristics?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            Log.i(TAG, "Camera2 CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES: ${availableFpsRanges?.contentToString()}")
+
+            val configMap = characteristics?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val highSpeedRanges = try {
+                configMap?.getHighSpeedVideoFpsRangesFor(Size(ladder.width, ladder.height))
+            } catch (e: Exception) {
+                null
+            }
+            if (ladder.needsHighSpeedSession) {
+                Log.i(TAG, "Camera2 HighSpeedVideoFpsRanges for ${ladder.width}x${ladder.height}: ${highSpeedRanges?.contentToString()}")
+            }
+
+            val rangeSource = if (ladder.needsHighSpeedSession && highSpeedRanges != null && highSpeedRanges.isNotEmpty()) {
+                highSpeedRanges
+            } else {
+                availableFpsRanges
+            }
+
+            // This device exposes NO normal-session 60fps at any resolution (every
+            // output's min frame duration is 33ms = 30fps); 1080p60 exists only as a
+            // constrained high-speed config. So 60fps must go through the high-speed
+            // session. The close() teardown fix (stopRepeating + abortCaptures) is what
+            // keeps that session from wedging the HAL on stop/restart.
+            var selectedRange = selectBestFpsRange(rangeSource, ladder.fps)
+            // For a high-speed session, this device only advertises FIXED ranges of
+            // [120,120]/[240,240] (and variable [30,120]/[30,240]) for 1080p — no
+            // [60,60]. Variable ranges reliably CHIUSECASE-timeout here, so pick the
+            // lowest FIXED range >= target and drop frames down to the target rate.
+            if (ladder.needsHighSpeedSession && highSpeedRanges != null) {
+                val fixed = highSpeedRanges.filter { it.lower == it.upper && it.upper >= ladder.fps }
+                    .minByOrNull { it.upper }
+                if (fixed != null) selectedRange = fixed
+            }
+            Log.i(TAG, "Camera2 selected AE FPS range: $selectedRange for target ${ladder.fps} fps (high-speed: ${ladder.needsHighSpeedSession})")
+
             val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 addTarget(surface)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(ladder.fps, ladder.fps))
+                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, selectedRange)
             }.build()
 
             val sessionStateCallback = object : CameraCaptureSession.StateCallback() {
@@ -175,12 +217,37 @@ class Camera2Pipeline(context: Context) {
         cameraHandler: Handler
     ) {
         try {
+            val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+                private var frameCount = 0L
+                private var lastLogTimeNs = 0L
+
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: android.hardware.camera2.TotalCaptureResult
+                ) {
+                    val sensorTimestampNs = result.get(android.hardware.camera2.CaptureResult.SENSOR_TIMESTAMP) ?: return
+                    frameCount++
+                    if (lastLogTimeNs == 0L) {
+                        lastLogTimeNs = sensorTimestampNs
+                    } else {
+                        val elapsedNs = sensorTimestampNs - lastLogTimeNs
+                        if (elapsedNs >= 5_000_000_000L) { // Log every 5 seconds
+                            val fps = (frameCount * 1_000_000_000.0) / elapsedNs
+                            Log.i(TAG, "Camera2 Sensor FPS: %.2f (frames: %d)".format(fps, frameCount))
+                            frameCount = 0L
+                            lastLogTimeNs = sensorTimestampNs
+                        }
+                    }
+                }
+            }
+
             if (ladder.needsHighSpeedSession) {
                 val highSpeedSession = session as CameraConstrainedHighSpeedCaptureSession
                 val burst = highSpeedSession.createHighSpeedRequestList(request)
-                highSpeedSession.setRepeatingBurst(burst, null, cameraHandler)
+                highSpeedSession.setRepeatingBurst(burst, captureCallback, cameraHandler)
             } else {
-                session.setRepeatingRequest(request, null, cameraHandler)
+                session.setRepeatingRequest(request, captureCallback, cameraHandler)
             }
             stateCallback?.onStreamingStarted()
         } catch (e: Exception) {
@@ -210,5 +277,39 @@ class Camera2Pipeline(context: Context) {
 
     companion object {
         private const val TAG = "Camera2Pipeline"
+
+        fun selectBestFpsBounds(availableFpsRanges: List<Pair<Int, Int>>, targetFps: Int): Pair<Int, Int> {
+            if (availableFpsRanges.isEmpty()) return Pair(targetFps, targetFps)
+
+            // Rule 3: Prefer exact [target, target] only when explicitly advertised
+            val exactMatch = availableFpsRanges.find { it.first == targetFps && it.second == targetFps }
+            if (exactMatch != null) return exactMatch
+
+            // Rule 4: Choose an advertised range whose upper bound equals target, preferring highest lower bound
+            val exactUpperMatches = availableFpsRanges.filter { it.second == targetFps }
+            if (exactUpperMatches.isNotEmpty()) {
+                return exactUpperMatches.maxByOrNull { it.first }!!
+            }
+
+            // Otherwise, choose higher or equal upper bound
+            val higherOrEqual = availableFpsRanges.filter { it.second >= targetFps }
+            if (higherOrEqual.isNotEmpty()) {
+                return higherOrEqual.minByOrNull { it.second - targetFps }!!
+            }
+
+            // Fallback to highest available upper bound
+            return availableFpsRanges.maxByOrNull { it.second }!!
+        }
+
+        fun selectBestFpsRange(availableFpsRanges: Array<Range<Int>>?, targetFps: Int): Range<Int> {
+            if (availableFpsRanges == null || availableFpsRanges.isEmpty()) return Range(targetFps, targetFps)
+            val pairs = try {
+                availableFpsRanges.map { Pair(it.lower, it.upper) }
+            } catch (e: Exception) {
+                emptyList()
+            }
+            val best = selectBestFpsBounds(pairs, targetFps)
+            return Range(best.first, best.second)
+        }
     }
 }

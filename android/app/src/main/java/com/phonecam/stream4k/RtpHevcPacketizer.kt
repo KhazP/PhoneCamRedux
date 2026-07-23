@@ -6,7 +6,7 @@ package com.phonecam.stream4k
  *
  * Input is one Annex-B access unit (NAL units prefixed with 00 00 01 or
  * 00 00 00 01 start codes). Output is a list of complete RTP packets with a
- * 12-byte header (PT=96, marker on the last packet of the access unit only).
+ * standard 12-byte header (PT=96, marker on the last packet of the access unit only).
  *
  * Stateful: the RTP sequence number advances across [packetize] calls.
  */
@@ -16,12 +16,13 @@ class RtpHevcPacketizer(
     initialSequenceNumber: Int = 0x1F00
 ) {
     private var sequenceNumber = initialSequenceNumber and 0xFFFF
-    private val history = arrayOfNulls<ByteArray>(256)
+    private val history = arrayOfNulls<ByteArray>(4096)
 
     fun getPacket(seq: Int): ByteArray? {
-        val packet = history[seq % 256] ?: return null
+        val idx = ((seq % 4096) + 4096) % 4096
+        val packet = synchronized(history) { history[idx] } ?: return null
         val packetSeq = ((packet[2].toInt() and 0xFF) shl 8) or (packet[3].toInt() and 0xFF)
-        return if (packetSeq == seq) packet else null
+        return if (packetSeq == (seq and 0xFFFF)) packet else null
     }
 
     /**
@@ -31,10 +32,23 @@ class RtpHevcPacketizer(
      */
     fun packetize(accessUnit: ByteArray, ptsUs: Long): List<ByteArray> {
         val timestamp = ptsUs * RTP_CLOCK_HZ / 1_000_000L
-        val nals = splitAnnexB(accessUnit).filter { nal ->
+        val rawNals = splitAnnexB(accessUnit).filter { nal ->
             nal.size >= HEVC_NAL_HEADER_SIZE && nalType(nal) != NAL_TYPE_AUD
         }
-        if (nals.isEmpty()) return emptyList()
+        if (rawNals.isEmpty()) return emptyList()
+
+        val nals = mutableListOf<ByteArray>()
+        val seenNalBytes = mutableSetOf<List<Byte>>()
+        for (nal in rawNals) {
+            val type = nalType(nal)
+            if (type == 32 || type == 33 || type == 34) {
+                val key = nal.toList()
+                if (!seenNalBytes.add(key)) {
+                    continue // Skip exact byte duplicate parameter set
+                }
+            }
+            nals.add(nal)
+        }
 
         val packets = mutableListOf<ByteArray>()
         for (nal in nals) {
@@ -44,6 +58,7 @@ class RtpHevcPacketizer(
                 packets.addAll(buildFuPackets(nal, timestamp))
             }
         }
+        if (packets.isEmpty()) return emptyList()
         // Marker bit goes only on the final packet of the access unit.
         val last = packets[packets.size - 1]
         last[1] = (last[1].toInt() or 0x80).toByte()
@@ -85,12 +100,10 @@ class RtpHevcPacketizer(
     }
 
     private fun writeRtpHeader(packet: ByteArray, timestamp: Long) {
-        packet[0] = 0x80.toByte() // V=2, P=0, X=0, CC=0
+        packet[0] = 0x80.toByte() // V=2, P=0, X=0, CC=0 (standard 12-byte header)
         packet[1] = PAYLOAD_TYPE.toByte() // marker applied later on last packet
         packet[2] = (sequenceNumber shr 8).toByte()
         packet[3] = (sequenceNumber and 0xFF).toByte()
-        history[sequenceNumber % 256] = packet
-        sequenceNumber = (sequenceNumber + 1) and 0xFFFF
         packet[4] = (timestamp shr 24).toByte()
         packet[5] = (timestamp shr 16).toByte()
         packet[6] = (timestamp shr 8).toByte()
@@ -99,10 +112,16 @@ class RtpHevcPacketizer(
         packet[9] = (ssrc shr 16).toByte()
         packet[10] = (ssrc shr 8).toByte()
         packet[11] = ssrc.toByte()
+
+        val idx = ((sequenceNumber % 4096) + 4096) % 4096
+        synchronized(history) {
+            history[idx] = packet
+        }
+        sequenceNumber = (sequenceNumber + 1) and 0xFFFF
     }
 
     companion object {
-        const val DEFAULT_MTU = 1400
+        const val DEFAULT_MTU = 1200
         const val DEFAULT_SSRC = 0x50434B36
         const val PAYLOAD_TYPE = 96
         const val RTP_HEADER_SIZE = 12
@@ -119,9 +138,9 @@ class RtpHevcPacketizer(
         }
 
         /**
-         * Splits an Annex-B buffer into NAL units (start codes stripped,
-         * trailing zero bytes trimmed). Buffers without any start code are
-         * returned as a single NAL unit; empty NALs are dropped.
+         * Splits an Annex-B buffer into NAL units (start codes stripped).
+         * Trailing zero bytes of NAL units are NOT trimmed.
+         * Buffers without any start code are returned as a single NAL unit; empty/all-zero NALs are dropped.
          */
         fun splitAnnexB(data: ByteArray): List<ByteArray> {
             val nals = mutableListOf<ByteArray>()
@@ -130,7 +149,11 @@ class RtpHevcPacketizer(
             while (i + 2 < data.size) {
                 if (data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte()) {
                     if (nalStart >= 0) {
-                        addTrimmed(nals, data, nalStart, i)
+                        var nalEnd = i
+                        if (nalEnd > nalStart && data[nalEnd - 1] == 0.toByte()) {
+                            nalEnd--
+                        }
+                        addNal(nals, data, nalStart, nalEnd)
                     }
                     i += 3
                     nalStart = i
@@ -139,21 +162,16 @@ class RtpHevcPacketizer(
                 }
             }
             if (nalStart >= 0) {
-                addTrimmed(nals, data, nalStart, data.size)
-            } else if (data.isNotEmpty()) {
-                // No start code at all: treat the whole buffer as one NAL unit.
-                addTrimmed(nals, data, 0, data.size)
+                addNal(nals, data, nalStart, data.size)
+            } else if (data.isNotEmpty() && data.any { it != 0.toByte() }) {
+                addNal(nals, data, 0, data.size)
             }
             return nals
         }
 
-        private fun addTrimmed(nals: MutableList<ByteArray>, data: ByteArray, start: Int, end: Int) {
-            var trimmedEnd = end
-            while (trimmedEnd > start && data[trimmedEnd - 1] == 0.toByte()) {
-                trimmedEnd--
-            }
-            if (trimmedEnd > start) {
-                nals.add(data.copyOfRange(start, trimmedEnd))
+        private fun addNal(nals: MutableList<ByteArray>, data: ByteArray, start: Int, end: Int) {
+            if (end > start) {
+                nals.add(data.copyOfRange(start, end))
             }
         }
     }

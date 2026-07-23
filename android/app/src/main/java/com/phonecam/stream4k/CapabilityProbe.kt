@@ -39,17 +39,26 @@ interface DeviceCapabilitiesSource {
     /** True when at least one HEVC video encoder is present. */
     fun hasHevcEncoder(): Boolean
 
+    /** True when at least one AVC (H.264) video encoder is present. */
+    fun hasAvcEncoder(): Boolean = true
+
     /** True when some HEVC encoder claims support for this size/rate. */
     fun hevcEncoderSupports(width: Int, height: Int, fps: Int): Boolean
+
+    /** True when some AVC encoder claims support for this size/rate. */
+    fun avcEncoderSupports(width: Int, height: Int, fps: Int): Boolean = true
 
     fun encoderNames(): List<String>
 }
 
 object CapabilityProbe {
-    private val CANDIDATES = listOf(
+    val CANDIDATES = listOf(
         Ladder(3840, 2160, 60, false, 35_000_000, "4K60 HEVC"),
-        Ladder(3840, 2160, 30, false, 25_000_000, "4K30 HEVC fallback"),
-        Ladder(1920, 1080, 60, false, 12_000_000, "1080p60 HEVC fallback")
+        Ladder(3840, 2160, 30, false, 20_000_000, "4K30 HEVC fallback"),
+        Ladder(1920, 1080, 60, false, 12_000_000, "1080p60 HEVC fallback"),
+        Ladder(1920, 1080, 30, false, 6_000_000, "1080p30 HEVC fallback"),
+        Ladder(1280, 720, 60, false, 4_000_000, "720p60 HEVC fallback"),
+        Ladder(1280, 720, 30, false, 2_000_000, "720p30 HEVC fallback")
     )
 
     /** Pure decision over camera combos; assumes every combo works in a normal session. */
@@ -66,18 +75,32 @@ object CapabilityProbe {
         hevcOk: Boolean,
         normalSessionSupported: Set<Triple<Int, Int, Int>>
     ): Ladder? {
-        if (!hevcOk) return null
+        return supportedLadders(supported, hevcOk, normalSessionSupported).firstOrNull()
+    }
+
+    /**
+     * Returns all candidate ladders supported by [supported] combos and HEVC support.
+     */
+    fun supportedLadders(
+        supported: Set<Triple<Int, Int, Int>>,
+        hevcOk: Boolean,
+        normalSessionSupported: Set<Triple<Int, Int, Int>> = supported
+    ): List<Ladder> {
+        if (!hevcOk) return emptyList()
+        val result = mutableListOf<Ladder>()
         for (candidate in CANDIDATES) {
             val combo = Triple(candidate.width, candidate.height, candidate.fps)
             if (combo in supported) {
                 val needsHighSpeed = combo !in normalSessionSupported
-                return candidate.copy(
-                    needsHighSpeedSession = needsHighSpeed,
-                    reason = candidate.reason + if (needsHighSpeed) " via constrained high-speed session" else ""
+                result.add(
+                    candidate.copy(
+                        needsHighSpeedSession = needsHighSpeed,
+                        reason = candidate.reason + if (needsHighSpeed) " via constrained high-speed session" else ""
+                    )
                 )
             }
         }
-        return null
+        return result
     }
 }
 
@@ -192,13 +215,41 @@ class AndroidCapabilityProbe(context: Context) : DeviceCapabilitiesSource {
         }
     }
 
+    override fun hasAvcEncoder(): Boolean {
+        return avcEncoderInfos().isNotEmpty()
+    }
+
+    override fun avcEncoderSupports(width: Int, height: Int, fps: Int): Boolean {
+        return avcEncoderInfos().any { info ->
+            try {
+                val capabilities = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                capabilities.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
+            } catch (e: Exception) {
+                try {
+                    val capabilities = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    capabilities.videoCapabilities?.isSizeSupported(width, height) == true
+                } catch (e2: Exception) {
+                    false
+                }
+            }
+        }
+    }
+
     override fun encoderNames(): List<String> {
-        return hevcEncoderInfos().map { it.name }
+        return (hevcEncoderInfos() + avcEncoderInfos()).map { it.name }.distinct()
     }
 
     private fun hevcEncoderInfos() = try {
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
             info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) }
+        }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    private fun avcEncoderInfos() = try {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
+            info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }
         }
     } catch (e: Exception) {
         emptyList()

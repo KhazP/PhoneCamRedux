@@ -48,6 +48,10 @@ open class Stream4kController(context: Context) {
         private set
     @Volatile var currentBitrate = 0
         internal set
+    @Volatile var rttMs: Double = 0.0
+        internal set
+    @Volatile var clockOffsetMs: Double = 0.0
+        internal set
     @Volatile private var lastMessageTime = 0L
     @Volatile private var keepaliveThread: Thread? = null
     private var tcpServerSocket: java.net.ServerSocket? = null
@@ -55,12 +59,33 @@ open class Stream4kController(context: Context) {
     @Volatile private var tcpSender: TcpStreamSender? = null
     private var tcpControlThread: Thread? = null
 
+    fun updateRttAndClockOffset(clientSendTimeMs: Long, serverRecvTimeMs: Long, serverSendTimeMs: Long, clientRecvTimeMs: Long) {
+        if (clientSendTimeMs > 0 && clientRecvTimeMs >= clientSendTimeMs) {
+            val rtt = (clientRecvTimeMs - clientSendTimeMs) - (serverSendTimeMs - serverRecvTimeMs)
+            val offset = ((serverRecvTimeMs - clientSendTimeMs) + (serverSendTimeMs - clientRecvTimeMs)) / 2.0
+            rttMs = maxOf(0.0, rtt.toDouble())
+            clockOffsetMs = offset
+            sender?.updateRttAndClockOffset(rttMs, clockOffsetMs)
+        }
+    }
+
     fun probeLadder(): Ladder? {
         val p = probe
         return if (p is AndroidCapabilityProbe) {
             p.probe()
         } else {
             CapabilityProbe.chooseLadder(p.supportedCombos(), p.hasHevcEncoder(), p.normalSessionCombos())
+        }
+    }
+
+    fun probeLadders(): List<Ladder> {
+        val p = probe
+        return if (p is AndroidCapabilityProbe) {
+            val top = p.probe()
+            if (top == null) emptyList()
+            else CapabilityProbe.supportedLadders(p.supportedCombos(), p.hasHevcEncoder(), p.normalSessionCombos())
+        } else {
+            CapabilityProbe.supportedLadders(p.supportedCombos(), p.hasHevcEncoder(), p.normalSessionCombos())
         }
     }
 
@@ -167,7 +192,7 @@ open class Stream4kController(context: Context) {
 
     /** Idempotent streaming-only stop; the control listener keeps running. */
     @Synchronized
-    fun stopStreaming() {
+    open fun stopStreaming() {
         stopKeepaliveMonitor()
         camera?.close()
         camera = null
@@ -191,6 +216,14 @@ open class Stream4kController(context: Context) {
 
     fun isStreaming(): Boolean = encoder != null
 
+    fun isLoopbackClient(): Boolean {
+        return lastPeerAddress?.isLoopbackAddress == true
+    }
+
+    fun isTcpActive(): Boolean {
+        return tcpClientSocket != null && tcpClientSocket?.isConnected == true
+    }
+
     @Synchronized
     private fun startKeepaliveMonitor() {
         stopKeepaliveMonitor()
@@ -202,9 +235,10 @@ open class Stream4kController(context: Context) {
                 } catch (e: InterruptedException) {
                     break
                 }
-                if (System.currentTimeMillis() - lastMessageTime > 5000) {
-                    Log.w(TAG, "ABR/Keepalive: Timeout. No control messages received from peer in 5s. Stopping stream.")
-                    listener?.onStatus("4K UDP stopped: client timeout")
+                // Only enforce keepalive timeout if client control session was established via RPC
+                if (lastPeerAddress != null && System.currentTimeMillis() - lastMessageTime > 10000) {
+                    Log.w(TAG, "ABR/Keepalive: Timeout. No control messages received from peer in 10s. Stopping stream.")
+                    listener?.onStatus("UDP stopped: client timeout")
                     stopStreaming()
                     break
                 }
@@ -225,10 +259,107 @@ open class Stream4kController(context: Context) {
     // UDP control protocol on port 47822
     // ------------------------------------------------------------------
 
+    private var powerManager: android.os.PowerManager? = null
+    private var thermalListener: android.os.PowerManager.OnThermalStatusChangedListener? = null
+    private var powerSaveReceiver: android.content.BroadcastReceiver? = null
+
+    open fun triggerThermalOrBatteryStepDown(reason: String) {
+        val ladder = activeLadder ?: return
+        val nextLadder = getNextLowerLadder(ladder)
+        if (nextLadder != null) {
+            Log.i(TAG, "Thermal/Battery guardrail ($reason): stepping down from ${ladder.summary} to ${nextLadder.summary}")
+            listener?.onStatus("Guardrail ($reason): stepping down to ${nextLadder.summary}")
+            val ip = lastPeerAddress?.hostAddress ?: "127.0.0.1"
+            val port = lastPeerPort ?: 5004
+            Thread { start(nextLadder, ip, port) }.start()
+        }
+    }
+
+    open fun handleThermalStatusChanged(status: Int) {
+        when {
+            status >= android.os.PowerManager.THERMAL_STATUS_EMERGENCY -> {
+                Log.e(TAG, "Thermal emergency ($status): stopping streaming to protect device")
+                listener?.onStatus("Thermal EMERGENCY ($status): stopping stream")
+                stopStreaming()
+            }
+            status >= android.os.PowerManager.THERMAL_STATUS_SEVERE -> {
+                val ladder = activeLadder
+                if (ladder != null) {
+                    val lowestLadder = getLowestAvailableLadder() ?: getNextLowerLadder(ladder)
+                    if (lowestLadder != null && lowestLadder != ladder) {
+                        Log.w(TAG, "Thermal severe/critical ($status): stepping down to lowest ${lowestLadder.summary}")
+                        listener?.onStatus("Thermal SEVERE ($status): stepping down to ${lowestLadder.summary}")
+                        val ip = lastPeerAddress?.hostAddress ?: "127.0.0.1"
+                        val port = lastPeerPort ?: 5004
+                        Thread { start(lowestLadder, ip, port) }.start()
+                    } else {
+                        currentBitrate = (currentBitrate * 0.5).toInt().coerceAtLeast(1_000_000)
+                        encoder?.setBitrate(currentBitrate)
+                        sender?.setBitrate(currentBitrate)
+                    }
+                }
+            }
+            status >= android.os.PowerManager.THERMAL_STATUS_MODERATE -> {
+                triggerThermalOrBatteryStepDown("Thermal status MODERATE ($status)")
+            }
+        }
+    }
+
+    internal fun getLowestAvailableLadder(): Ladder? {
+        val combos = try { probe.supportedCombos() } catch (e: Exception) { emptySet() }
+        val normalSession = try { probe.normalSessionCombos() } catch (e: Exception) { combos }
+        val allLadders = CapabilityProbe.supportedLadders(combos, probe.hasHevcEncoder(), normalSession)
+        return allLadders.lastOrNull()
+    }
+
+    private fun setupGuardrails() {
+        powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            val listener = android.os.PowerManager.OnThermalStatusChangedListener { status ->
+                handleThermalStatusChanged(status)
+            }
+            try {
+                powerManager?.addThermalStatusListener(listener)
+                thermalListener = listener
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to register thermal listener: ${e.message}")
+            }
+        }
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: android.content.Intent) {
+                if (android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED == intent.action) {
+                    if (powerManager?.isPowerSaveMode == true) {
+                        triggerThermalOrBatteryStepDown("Power Save Mode Enabled")
+                    }
+                }
+            }
+        }
+        try {
+            appContext.registerReceiver(receiver, android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED))
+            powerSaveReceiver = receiver
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register power save receiver: ${e.message}")
+        }
+    }
+
+    private fun teardownGuardrails() {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            thermalListener?.let {
+                try { powerManager?.removeThermalStatusListener(it) } catch (_: Exception) {}
+            }
+            thermalListener = null
+        }
+        powerSaveReceiver?.let {
+            try { appContext.unregisterReceiver(it) } catch (_: Exception) {}
+        }
+        powerSaveReceiver = null
+    }
+
     @Synchronized
     fun startControlListener() {
         if (controlRunning) return
         controlRunning = true
+        setupGuardrails()
         controlThread = Thread({ controlLoop() }, "PhoneCam4kControl").apply {
             isDaemon = true
             start()
@@ -242,6 +373,7 @@ open class Stream4kController(context: Context) {
     @Synchronized
     fun stopControlListener() {
         controlRunning = false
+        teardownGuardrails()
         try {
             controlSocket?.close()
         } catch (e: Exception) {
@@ -270,7 +402,10 @@ open class Stream4kController(context: Context) {
 
     private fun tcpControlLoop() {
         val serverSocket = try {
-            java.net.ServerSocket(CONTROL_PORT)
+            java.net.ServerSocket().apply {
+                reuseAddress = true
+                bind(java.net.InetSocketAddress(CONTROL_PORT))
+            }
         } catch (e: Exception) {
             Log.e(TAG, "TCP control listener bind failed on $CONTROL_PORT", e)
             return
@@ -284,6 +419,7 @@ open class Stream4kController(context: Context) {
             }
             tcpClientSocket = client
             try {
+                client.soTimeout = 2000
                 val input = java.io.DataInputStream(client.getInputStream())
                 val outSender = TcpStreamSender(client) { stats ->
                     listener?.onStatus(
@@ -300,7 +436,7 @@ open class Stream4kController(context: Context) {
                 
                 while (controlRunning) {
                     val channel = input.readByte()
-                    val reserved = input.readByte()
+                    input.readByte() // reserved byte
                     val length = input.readInt()
                     val payload = ByteArray(length)
                     input.readFully(payload)
@@ -327,7 +463,10 @@ open class Stream4kController(context: Context) {
 
     private fun controlLoop() {
         val socket = try {
-            DatagramSocket(CONTROL_PORT)
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                bind(java.net.InetSocketAddress(CONTROL_PORT))
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Control listener bind failed on $CONTROL_PORT", e)
             controlRunning = false
@@ -344,6 +483,32 @@ open class Stream4kController(context: Context) {
                 break
             }
             lastPeerAddress = packet.address
+
+            // Check for 32-byte binary feedback packet ('F', 'B', ver 1, type 1)
+            if (packet.length == 32 && buffer[0] == 'F'.code.toByte() && buffer[1] == 'B'.code.toByte() && buffer[2] == 1.toByte() && buffer[3] == 1.toByte()) {
+                val crc = java.util.zip.CRC32()
+                crc.update(buffer, 0, 28)
+                val calculatedCrc = crc.value and 0xFFFFFFFFL
+                val packetCrc = ((buffer[28].toLong() and 0xFF) shl 24) or
+                                ((buffer[29].toLong() and 0xFF) shl 16) or
+                                ((buffer[30].toLong() and 0xFF) shl 8) or
+                                (buffer[31].toLong() and 0xFF)
+                if (calculatedCrc == packetCrc) {
+                    lastMessageTime = System.currentTimeMillis()
+                    val lossRaw = ((buffer[8].toInt() and 0xFF) shl 8) or (buffer[9].toInt() and 0xFF)
+                    val lossFraction = lossRaw / 65535.0
+                    val nackCount = ((buffer[10].toInt() and 0xFF) shl 8) or (buffer[11].toInt() and 0xFF)
+                    val jitterRaw = ((buffer[12].toLong() and 0xFF) shl 24) or ((buffer[13].toLong() and 0xFF) shl 16) or ((buffer[14].toLong() and 0xFF) shl 8) or (buffer[15].toLong() and 0xFF)
+                    val jitterMs = jitterRaw / 65536.0
+                    val rttRaw = ((buffer[16].toLong() and 0xFF) shl 24) or ((buffer[17].toLong() and 0xFF) shl 16) or ((buffer[18].toLong() and 0xFF) shl 8) or (buffer[19].toLong() and 0xFF)
+                    val rttMs = rttRaw / 65536.0
+                    val arrivalDeltaRaw = ((buffer[20].toInt() and 0xFF) shl 24) or ((buffer[21].toInt() and 0xFF) shl 16) or ((buffer[22].toInt() and 0xFF) shl 8) or (buffer[23].toInt() and 0xFF)
+                    val arrivalDeltaMs = arrivalDeltaRaw / 65536.0
+                    handleBitrateAdaptation(lossFraction, jitterMs, nackCount.toDouble(), rttMs, arrivalDeltaMs)
+                    continue
+                }
+            }
+
             val text = String(packet.data, packet.offset, packet.length, StandardCharsets.UTF_8).trim()
             val reply = handleControlCommand(text, packet.address, packet.port)
             if (reply != null) {
@@ -373,20 +538,28 @@ open class Stream4kController(context: Context) {
         
         return when (type) {
             "ping" -> {
-                val ladder = probeLadder()
-                val builder = StringBuilder()
-                builder.append("{\"version\":\"1.0\",\"type\":\"pong\",\"device_name\":\"Android Phone\",\"capabilities\":{\"ladder\":[")
-                builder.append("{\"width\":3840,\"height\":2160,\"fps\":60,\"bitrate\":35000000},")
-                builder.append("{\"width\":3840,\"height\":2160,\"fps\":30,\"bitrate\":25000000},")
-                builder.append("{\"width\":1920,\"height\":1080,\"fps\":60,\"bitrate\":12000000}")
-                builder.append("]},\"state\":\"${if (isStreaming()) "streaming" else "idle"}\"}")
-                builder.toString()
+                val clientTimeMs = (map["client_time_ms"] as? Number)?.toLong() ?: (map["ts"] as? Number)?.toLong() ?: 0L
+                val serverTimeMs = System.currentTimeMillis()
+                val ladders = probeLadders()
+                val ladderJson = ladders.joinToString(separator = ",", prefix = "[", postfix = "]") { l ->
+                    "{\"width\":${l.width},\"height\":${l.height},\"fps\":${l.fps},\"bitrate\":${l.bitrateBps}}"
+                }
+                "{\"version\":\"1.0\",\"type\":\"pong\",\"device_name\":\"Android Phone\",\"capabilities\":{\"ladder\":$ladderJson},\"state\":\"${if (isStreaming()) "streaming" else "idle"}\",\"server_time_ms\":$serverTimeMs,\"client_time_ms\":$clientTimeMs,\"rtt_ms\":$rttMs,\"clock_offset_ms\":$clockOffsetMs}"
+            }
+            "pong", "rtt_pong", "rtt_ping" -> {
+                val clientSend = (map["client_time_ms"] as? Number)?.toLong() ?: 0L
+                val serverRecv = (map["server_time_ms"] as? Number)?.toLong() ?: 0L
+                val serverSend = (map["server_send_time_ms"] as? Number)?.toLong() ?: serverRecv
+                if (clientSend > 0) {
+                    updateRttAndClockOffset(clientSend, serverRecv, serverSend, System.currentTimeMillis())
+                }
+                null
             }
             "connect" -> {
                 val sel = map["selected_ladder"] as? Map<*, *>
-                val w = (sel?.get("width") as? Number)?.toInt() ?: 1920
-                val h = (sel?.get("height") as? Number)?.toInt() ?: 1080
-                val fps = (sel?.get("fps") as? Number)?.toInt() ?: 60
+                val w = (sel?.get("width") as? Number)?.toInt() ?: (map["width"] as? Number)?.toInt() ?: 1920
+                val h = (sel?.get("height") as? Number)?.toInt() ?: (map["height"] as? Number)?.toInt() ?: 1080
+                val fps = (sel?.get("fps") as? Number)?.toInt() ?: (map["fps"] as? Number)?.toInt() ?: 60
                 val streamPort = (map["stream_port"] as? Number)?.toInt() ?: 5004
                 
                 val resolved = resolveRequestedLadder(w, h, fps, 0)
@@ -401,7 +574,19 @@ open class Stream4kController(context: Context) {
                 }
             }
             "start" -> {
-                val ladder = activeLadder ?: resolveRequestedLadder(1920, 1080, 60, 0)!!
+                val sel = map["selected_ladder"] as? Map<*, *>
+                val w = (sel?.get("width") as? Number)?.toInt() ?: (map["width"] as? Number)?.toInt() ?: (map["w"] as? Number)?.toInt()
+                val h = (sel?.get("height") as? Number)?.toInt() ?: (map["height"] as? Number)?.toInt() ?: (map["h"] as? Number)?.toInt()
+                val fps = (sel?.get("fps") as? Number)?.toInt() ?: (map["fps"] as? Number)?.toInt()
+
+                if (w != null && h != null && fps != null) {
+                    val req = resolveRequestedLadder(w, h, fps, 0)
+                    if (req != null) {
+                        activeLadder = req
+                        negotiatedLadder = req
+                    }
+                }
+                val ladder = activeLadder ?: resolveRequestedLadder(1920, 1080, 60, 0) ?: probeLadder()!!
                 val ip = lastPeerAddress?.hostAddress ?: peerAddress.hostAddress
                 val port = lastPeerPort ?: 5004
                 val ok = start(ladder, ip, port)
@@ -436,22 +621,74 @@ open class Stream4kController(context: Context) {
                 val lossFraction = lossFractionObj?.toDouble() ?: 0.0
                 val jitterMsObj = map["jitter_ms"] as? Number
                 val jitterMs = jitterMsObj?.toDouble() ?: 0.0
-                handleBitrateAdaptation(lossFraction, jitterMs)
+                val nackRate = (map["nack_rate"] as? Number)?.toDouble() ?: (map["nack_count"] as? Number)?.toDouble() ?: 0.0
+                val rttMsVal = (map["rtt_ms"] as? Number)?.toDouble() ?: 0.0
+                val arrivalDeltaMs = (map["arrival_delta_ms"] as? Number)?.toDouble() ?: 0.0
+                val congestionState = map["congestion_state"] as? String ?: "normal"
+                if (rttMsVal > 0.0) {
+                    this.rttMs = rttMsVal
+                    sender?.updateRttAndClockOffset(rttMsVal, clockOffsetMs)
+                }
+                handleBitrateAdaptation(lossFraction, jitterMs, nackRate, rttMsVal, arrivalDeltaMs, congestionState)
                 null
             }
             else -> null
         }
     }
 
-    internal fun handleBitrateAdaptation(lossFraction: Double, jitterMs: Double) {
+    internal fun getTierFloor(ladder: Ladder): Int {
+        return when {
+            ladder.width == 3840 && ladder.fps == 60 -> 25_000_000
+            ladder.width == 3840 && ladder.fps == 30 -> 15_000_000
+            ladder.width == 1920 && ladder.fps == 60 -> 8_000_000
+            else -> 4_000_000
+        }
+    }
+
+    internal fun handleBitrateAdaptation(
+        lossFraction: Double,
+        jitterMs: Double,
+        nackRate: Double = 0.0,
+        rttMs: Double = 0.0,
+        arrivalDeltaMs: Double = 0.0,
+        congestionState: String = "normal"
+    ) {
         val ladder = activeLadder ?: return
         val enc = encoder ?: return
+
+        // Emergency / Outage Guard Step Down
+        if (lossFraction > 0.05 || nackRate > 50.0) {
+            consecutiveGoodReports = 0
+            currentBitrate = (currentBitrate * 0.75).toInt()
+            val minBitrate = getTierFloor(ladder)
+            if (currentBitrate < minBitrate) {
+                val nextLadder = getNextLowerLadder(ladder)
+                if (nextLadder != null) {
+                    Log.i(TAG, "ABR Emergency: loss $lossFraction, nackRate $nackRate, stepping down to ${nextLadder.summary}")
+                    val ip = lastPeerAddress?.hostAddress ?: "127.0.0.1"
+                    val port = lastPeerPort ?: 5004
+                    Thread { start(nextLadder, ip, port) }.start()
+                } else {
+                    currentBitrate = minBitrate
+                    enc.setBitrate(currentBitrate)
+                    sender?.setBitrate(currentBitrate)
+                }
+            } else {
+                enc.setBitrate(currentBitrate)
+                sender?.setBitrate(currentBitrate)
+            }
+            enc.requestKeyFrame()
+            return
+        }
+
+        // Moderate Loss Throttling
         if (lossFraction > 0.02) {
             consecutiveGoodReports = 0
-            val minBitrate = ladder.bitrateBps / 2
+            val minBitrate = getTierFloor(ladder)
             if (currentBitrate > minBitrate) {
                 currentBitrate = (currentBitrate * 0.9).toInt().coerceAtLeast(minBitrate)
                 enc.setBitrate(currentBitrate)
+                sender?.setBitrate(currentBitrate)
                 Log.i(TAG, "ABR: loss $lossFraction > 2%, decreasing bitrate to $currentBitrate Bps")
             } else {
                 val nextLadder = getNextLowerLadder(ladder)
@@ -459,12 +696,33 @@ open class Stream4kController(context: Context) {
                     Log.i(TAG, "ABR: loss $lossFraction at floor, stepping down ladder to ${nextLadder.summary}")
                     val ip = lastPeerAddress?.hostAddress ?: "127.0.0.1"
                     val port = lastPeerPort ?: 5004
-                    Thread {
-                        start(nextLadder, ip, port)
-                    }.start()
+                    Thread { start(nextLadder, ip, port) }.start()
                 }
             }
-        } else if (lossFraction < 0.005 && jitterMs < 10.0) {
+            return
+        }
+
+        // Delay-Based Queue Draining
+        if (arrivalDeltaMs > 15.0 || congestionState == "overuse") {
+            consecutiveGoodReports = 0
+            currentBitrate = (currentBitrate * 0.85).toInt().coerceAtLeast(getTierFloor(ladder))
+            enc.setBitrate(currentBitrate)
+            sender?.setBitrate(currentBitrate)
+            Log.i(TAG, "ABR: delay/congestion overuse, draining queue to $currentBitrate Bps")
+            return
+        }
+
+        // RTT / Jitter Buffer Bloat Response
+        if (rttMs > 150.0 || jitterMs > 30.0) {
+            consecutiveGoodReports = 0
+            currentBitrate = getTierFloor(ladder)
+            enc.setBitrate(currentBitrate)
+            sender?.setBitrate(currentBitrate)
+            return
+        }
+
+        // Step-Up Probing
+        if (lossFraction < 0.005 && jitterMs < 10.0 && (rttMs <= 0.0 || rttMs < 50.0) && arrivalDeltaMs <= 2.0) {
             consecutiveGoodReports++
             if (consecutiveGoodReports >= 10) {
                 consecutiveGoodReports = 0
@@ -476,14 +734,13 @@ open class Stream4kController(context: Context) {
                             Log.i(TAG, "ABR: 10 consecutive good reports, stepping up ladder to ${nextLadder.summary}")
                             val ip = lastPeerAddress?.hostAddress ?: "127.0.0.1"
                             val port = lastPeerPort ?: 5004
-                            Thread {
-                                start(nextLadder, ip, port)
-                            }.start()
+                            Thread { start(nextLadder, ip, port) }.start()
                         }
                     }
                 } else {
                     currentBitrate = (currentBitrate * 1.10).toInt().coerceAtMost(ladder.bitrateBps)
                     enc.setBitrate(currentBitrate)
+                    sender?.setBitrate(currentBitrate)
                     Log.i(TAG, "ABR: 10 consecutive good reports, increasing bitrate to $currentBitrate Bps")
                 }
             }
@@ -499,16 +756,29 @@ open class Stream4kController(context: Context) {
         if (current.width == 3840 && current.height == 2160 && current.fps == 60) {
             val c4k30 = Triple(3840, 2160, 30)
             if (c4k30 in combos) {
-                return Ladder(3840, 2160, 30, c4k30 !in normalSession, 25_000_000, "4K30 HEVC fallback")
+                return Ladder(3840, 2160, 30, c4k30 !in normalSession, 20_000_000, "4K30 HEVC fallback")
             }
             val c1080p60 = Triple(1920, 1080, 60)
             if (c1080p60 in combos) {
                 return Ladder(1920, 1080, 60, c1080p60 !in normalSession, 12_000_000, "1080p60 HEVC fallback")
+            }
+            val c1080p30 = Triple(1920, 1080, 30)
+            if (c1080p30 in combos) {
+                return Ladder(1920, 1080, 30, c1080p30 !in normalSession, 6_000_000, "1080p30 HEVC fallback")
             }
         } else if (current.width == 3840 && current.height == 2160 && current.fps == 30) {
             val c1080p60 = Triple(1920, 1080, 60)
             if (c1080p60 in combos) {
                 return Ladder(1920, 1080, 60, c1080p60 !in normalSession, 12_000_000, "1080p60 HEVC fallback")
+            }
+            val c1080p30 = Triple(1920, 1080, 30)
+            if (c1080p30 in combos) {
+                return Ladder(1920, 1080, 30, c1080p30 !in normalSession, 6_000_000, "1080p30 HEVC fallback")
+            }
+        } else if (current.width == 1920 && current.height == 1080 && current.fps == 60) {
+            val c1080p30 = Triple(1920, 1080, 30)
+            if (c1080p30 in combos) {
+                return Ladder(1920, 1080, 30, c1080p30 !in normalSession, 6_000_000, "1080p30 HEVC fallback")
             }
         }
         return null
@@ -518,10 +788,23 @@ open class Stream4kController(context: Context) {
         val combos = try { probe.supportedCombos() } catch (e: Exception) { emptySet() }
         val normalSession = try { probe.normalSessionCombos() } catch (e: Exception) { combos }
         
-        if (current.width == 1920 && current.height == 1080 && current.fps == 60) {
+        if (current.width == 1920 && current.height == 1080 && current.fps == 30) {
+            val c1080p60 = Triple(1920, 1080, 60)
+            if (c1080p60 in combos) {
+                return Ladder(1920, 1080, 60, c1080p60 !in normalSession, 12_000_000, "1080p60 HEVC fallback")
+            }
             val c4k30 = Triple(3840, 2160, 30)
             if (c4k30 in combos) {
-                return Ladder(3840, 2160, 30, c4k30 !in normalSession, 25_000_000, "4K30 HEVC fallback")
+                return Ladder(3840, 2160, 30, c4k30 !in normalSession, 20_000_000, "4K30 HEVC fallback")
+            }
+            val c4k60 = Triple(3840, 2160, 60)
+            if (c4k60 in combos) {
+                return Ladder(3840, 2160, 60, c4k60 !in normalSession, 35_000_000, "4K60 HEVC")
+            }
+        } else if (current.width == 1920 && current.height == 1080 && current.fps == 60) {
+            val c4k30 = Triple(3840, 2160, 30)
+            if (c4k30 in combos) {
+                return Ladder(3840, 2160, 30, c4k30 !in normalSession, 20_000_000, "4K30 HEVC fallback")
             }
             val c4k60 = Triple(3840, 2160, 60)
             if (c4k60 in combos) {
@@ -543,38 +826,54 @@ open class Stream4kController(context: Context) {
         return false
     }
 
-    private fun resolveRequestedLadder(width: Int, height: Int, fps: Int, bitrateBps: Int): Ladder? {
-        val probed = probeLadder()
-        if (probed != null && probed.width == width && probed.height == height && probed.fps == fps) {
-            return probed
-        }
+    fun resolveRequestedLadder(width: Int, height: Int, fps: Int, bitrateBps: Int): Ladder? {
         val combos = try {
             probe.supportedCombos()
         } catch (e: Exception) {
             emptySet()
         }
-        if (Triple(width, height, fps) in combos) {
-            val normalCombos = try {
-                probe.normalSessionCombos()
-            } catch (e: Exception) {
-                combos
+        val normalCombos = try {
+            probe.normalSessionCombos()
+        } catch (e: Exception) {
+            combos
+        }
+
+        // Exact match check
+        if (Triple(width, height, fps) in combos || Triple(width, height, fps) in normalCombos) {
+            val needsHighSpeed = Triple(width, height, fps) !in normalCombos
+            val bitrate = if (bitrateBps > 0) bitrateBps else when {
+                width == 3840 && fps == 60 -> 35_000_000
+                width == 3840 && fps == 30 -> 20_000_000
+                width == 1920 && fps == 60 -> 12_000_000
+                width == 1920 && fps == 30 -> 6_000_000
+                else -> 4_000_000
             }
             return Ladder(
                 width = width,
                 height = height,
                 fps = fps,
-                needsHighSpeedSession = Triple(width, height, fps) !in normalCombos,
-                bitrateBps = if (bitrateBps > 0) bitrateBps else probed?.bitrateBps ?: DEFAULT_FALLBACK_BITRATE,
+                needsHighSpeedSession = needsHighSpeed,
+                bitrateBps = bitrate,
                 reason = "Requested ${width}x$height@$fps"
             )
         }
-        val clamped = probed?.takeIf {
+
+        // Find candidate ladder from supported combos
+        val candidate = CapabilityProbe.CANDIDATES.find {
+            it.width == width && it.height == height && it.fps == fps
+        } ?: CapabilityProbe.CANDIDATES.find {
             it.width <= width && it.height <= height && it.fps <= fps
         }
-        if (clamped != null) {
-            Log.i(TAG, "Control START clamped ${width}x$height@$fps -> ${clamped.summary}")
+
+        if (candidate != null) {
+            val needsHighSpeed = Triple(candidate.width, candidate.height, candidate.fps) !in normalCombos
+            return candidate.copy(
+                needsHighSpeedSession = needsHighSpeed,
+                reason = "Resolved ${candidate.width}x${candidate.height}@${candidate.fps}"
+            )
         }
-        return clamped
+
+        return probeLadder()
     }
 
     companion object {

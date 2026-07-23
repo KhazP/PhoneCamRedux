@@ -33,7 +33,7 @@ class CapabilityProbeTest {
         assertEquals(3840, ladder!!.width)
         assertEquals(2160, ladder.height)
         assertEquals(30, ladder.fps)
-        assertEquals(25_000_000, ladder.bitrateBps)
+        assertEquals(20_000_000, ladder.bitrateBps)
         assertTrue(ladder.reason.isNotEmpty())
     }
 
@@ -57,7 +57,22 @@ class CapabilityProbeTest {
     @Test
     fun returnsNullWhenNoComboMatches() {
         assertNull(CapabilityProbe.chooseLadder(emptySet(), hevcOk = true))
-        assertNull(CapabilityProbe.chooseLadder(setOf(Triple(1280, 720, 30)), hevcOk = true))
+        assertNull(CapabilityProbe.chooseLadder(setOf(Triple(640, 480, 30)), hevcOk = true))
+    }
+
+    @Test
+    fun fallsBackTo720pWhenHigherResolutionsUnavailable() {
+        val ladder60 = CapabilityProbe.chooseLadder(setOf(Triple(1280, 720, 60)), hevcOk = true)
+        assertNotNull(ladder60)
+        assertEquals(1280, ladder60!!.width)
+        assertEquals(720, ladder60.height)
+        assertEquals(60, ladder60.fps)
+
+        val ladder30 = CapabilityProbe.chooseLadder(setOf(Triple(1280, 720, 30)), hevcOk = true)
+        assertNotNull(ladder30)
+        assertEquals(1280, ladder30!!.width)
+        assertEquals(720, ladder30.height)
+        assertEquals(30, ladder30.fps)
     }
 
     @Test

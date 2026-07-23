@@ -38,18 +38,19 @@ open class HevcEncoder {
         fps: Int,
         iFrameIntervalSec: Int = 1,
         useCbr: Boolean = false,
-        persistentInputSurface: Surface? = null
+        persistentInputSurface: Surface? = null,
+        mimeType: String = MediaFormat.MIMETYPE_VIDEO_HEVC
     ) {
         check(codec == null) { "HevcEncoder already configured" }
-        val encoder = createCodec(width, height, fps)
-        val format = buildFormat(width, height, bitrateBps, fps, iFrameIntervalSec, useCbr, true)
+        val encoder = createCodec(width, height, fps, mimeType)
+        val format = buildFormat(width, height, bitrateBps, fps, iFrameIntervalSec, useCbr, true, mimeType)
         try {
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
             // Some encoders reject an explicit profile/level. Retry without it.
             Log.w(TAG, "Encoder rejected profile/level, retrying without", e)
             encoder.configure(
-                buildFormat(width, height, bitrateBps, fps, iFrameIntervalSec, useCbr, false),
+                buildFormat(width, height, bitrateBps, fps, iFrameIntervalSec, useCbr, false, mimeType),
                 null,
                 null,
                 MediaCodec.CONFIGURE_FLAG_ENCODE
@@ -135,12 +136,21 @@ open class HevcEncoder {
             when {
                 index == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    // csd-0 carries VPS+SPS+PPS as one Annex-B blob.
-                    val csdBuffer = encoder.outputFormat.getByteBuffer("csd-0")
-                    if (csdBuffer != null) {
-                        val bytes = ByteArray(csdBuffer.remaining())
-                        csdBuffer.get(bytes)
-                        csd = bytes
+                    // csd-0 carries VPS+SPS+PPS for HEVC, or SPS for AVC. csd-1 carries PPS for AVC.
+                    val csd0Buffer = try { encoder.outputFormat.getByteBuffer("csd-0") } catch (_: Exception) { null }
+                    val csd1Buffer = try { encoder.outputFormat.getByteBuffer("csd-1") } catch (_: Exception) { null }
+                    if (csd0Buffer != null) {
+                        val bytes0 = ByteArray(csd0Buffer.remaining())
+                        csd0Buffer.get(bytes0)
+                        val annexB0 = HevcFormatDetector.toAnnexB(bytes0)
+                        if (csd1Buffer != null) {
+                            val bytes1 = ByteArray(csd1Buffer.remaining())
+                            csd1Buffer.get(bytes1)
+                            val annexB1 = HevcFormatDetector.toAnnexB(bytes1)
+                            csd = annexB0 + annexB1
+                        } else {
+                            csd = annexB0
+                        }
                     }
                 }
                 index >= 0 -> {
@@ -167,20 +177,34 @@ open class HevcEncoder {
 
     private fun handleOutputBuffer(bytes: ByteArray, info: MediaCodec.BufferInfo) {
         if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-            // Codec-config-only buffer: store and skip.
-            csd = bytes
+            // Codec-config-only buffer: store normalized Annex-B csd and skip.
+            csd = HevcFormatDetector.toAnnexB(bytes)
             return
         }
         val isKeyFrame = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+        val rawAnnexB = HevcFormatDetector.toAnnexB(bytes)
+        val hasParamSets = HevcFormatDetector.containsParameterSets(rawAnnexB)
+
         val storedCsd = csd
-        val accessUnit = if (isKeyFrame && storedCsd != null) {
-            ByteArray(storedCsd.size + bytes.size).also { merged ->
-                System.arraycopy(storedCsd, 0, merged, 0, storedCsd.size)
-                System.arraycopy(bytes, 0, merged, storedCsd.size, bytes.size)
+        val accessUnit = if (isKeyFrame && !hasParamSets && storedCsd != null) {
+            val csdAnnexB = HevcFormatDetector.toAnnexB(storedCsd)
+            ByteArray(csdAnnexB.size + rawAnnexB.size).also { merged ->
+                System.arraycopy(csdAnnexB, 0, merged, 0, csdAnnexB.size)
+                System.arraycopy(rawAnnexB, 0, merged, csdAnnexB.size, rawAnnexB.size)
             }
         } else {
-            bytes
+            rawAnnexB
         }
+
+        // Diagnostic dumping: raw bytes, canonical AU bytes, NAL count/types, PTS, keyframe, SHA-256
+        val summary = HevcFormatDetector.summarizeAu(accessUnit)
+        Log.d(
+            TAG,
+            "AU Dump: rawBytes=${bytes.size}, canonicalBytes=${summary.byteLength}, " +
+            "ptsUs=${info.presentationTimeUs}, isKeyFrame=$isKeyFrame, " +
+            "nalCount=${summary.nalCount}, nalTypes=${summary.nalTypes}, sha256=${summary.sha256Hex}"
+        )
+
         callback?.onAccessUnit(accessUnit, info.presentationTimeUs, isKeyFrame)
     }
 
@@ -191,9 +215,10 @@ open class HevcEncoder {
         fps: Int,
         iFrameIntervalSec: Int,
         useCbr: Boolean,
-        withProfileLevel: Boolean
+        withProfileLevel: Boolean,
+        mimeType: String = MediaFormat.MIMETYPE_VIDEO_HEVC
     ): MediaFormat {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height)
+        val format = MediaFormat.createVideoFormat(mimeType, width, height)
         format.setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
             MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
@@ -213,34 +238,44 @@ open class HevcEncoder {
         format.setInteger(MediaFormat.KEY_PRIORITY, 0)
         format.setInteger(MediaFormat.KEY_LATENCY, 0)
         if (withProfileLevel) {
-            format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
-            format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel52)
+            if (mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+                format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel52)
+            } else if (mimeType == MediaFormat.MIMETYPE_VIDEO_AVC) {
+                format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
+            }
         }
         return format
     }
 
-    private fun createCodec(width: Int, height: Int, fps: Int): MediaCodec {
+    private fun createCodec(
+        width: Int,
+        height: Int,
+        fps: Int,
+        mimeType: String = MediaFormat.MIMETYPE_VIDEO_HEVC
+    ): MediaCodec {
         try {
             val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             for (info in infos) {
-                if (!info.isEncoder || !info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) }) {
+                if (!info.isEncoder || !info.supportedTypes.any { it.equals(mimeType, true) }) {
                     continue
                 }
                 val supported = try {
-                    val capabilities = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                    val capabilities = info.getCapabilitiesForType(mimeType)
                     capabilities.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
                 } catch (e: Exception) {
                     false
                 }
                 if (supported) {
-                    Log.i(TAG, "Using HEVC encoder ${info.name} for ${width}x$height@$fps")
+                    Log.i(TAG, "Using $mimeType encoder ${info.name} for ${width}x$height@$fps")
                     return MediaCodec.createByCodecName(info.name)
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Encoder scan failed, falling back to default", e)
         }
-        return MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+        return MediaCodec.createEncoderByType(mimeType)
     }
 
     companion object {

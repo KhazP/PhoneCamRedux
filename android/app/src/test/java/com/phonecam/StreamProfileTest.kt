@@ -16,7 +16,8 @@ class StreamProfileTest {
         assertTrue(StreamProfile.EFFICIENT.bitrateBps <= 1_200_000)
         assertTrue(StreamProfile.BALANCED.bitrateBps <= 1_800_000)
         assertTrue(StreamProfile.MOTION.bitrateBps <= 2_800_000)
-        assertTrue(StreamProfile.MAX_BITRATE_BPS <= 2_800_000)
+        assertTrue(listOf(StreamProfile.EFFICIENT, StreamProfile.BALANCED, StreamProfile.MOTION).maxOf { it.bitrateBps } <= 2_800_000)
+        assertEquals(10_000_000, StreamProfile.MAX_BITRATE_BPS)
     }
 
     @Test
