@@ -24,12 +24,12 @@ public class UdpStreamSender {
     private var connection: NWConnection?
     private var queue = [QueuedAccessUnit]()
     private let queueLimit = 8
-    
+
     private var framesSent: Int64 = 0
     private var packetsSent: Int64 = 0
     private var bytesSent: Int64 = 0
     private var droppedFrames: Int64 = 0
-    
+
     private var running = false
     private let lock = NSLock()
     private let streamQueue = DispatchQueue(label: "com.phonecam.stream4k.udpsender")
@@ -47,13 +47,13 @@ public class UdpStreamSender {
         defer { lock.unlock() }
         if running { return }
         running = true
-        
+
         queue.removeAll()
         framesSent = 0
         packetsSent = 0
         bytesSent = 0
         droppedFrames = 0
-        
+
         let connection = NWConnection(host: NWEndpoint.Host(targetIp), port: NWEndpoint.Port(rawValue: targetPort)!, using: .udp)
         connection.stateUpdateHandler = { state in
             switch state {
@@ -65,7 +65,7 @@ public class UdpStreamSender {
         }
         connection.start(queue: streamQueue)
         self.connection = connection
-        
+
         startLoop()
     }
 
@@ -86,7 +86,7 @@ public class UdpStreamSender {
             lock.unlock()
             return
         }
-        
+
         if queue.count >= queueLimit {
             queue.removeFirst()
             droppedFrames += 1
@@ -100,7 +100,7 @@ public class UdpStreamSender {
         lock.lock()
         let activeConnection = connection
         lock.unlock()
-        
+
         activeConnection?.send(content: packet, completion: .contentProcessed({ error in
             if let error = error {
                 print("UdpStreamSender: Retransmit failed for seq \(seq): \(error)")
@@ -115,28 +115,28 @@ public class UdpStreamSender {
     private func startLoop() {
         let timer = DispatchSource.makeTimerSource(queue: streamQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(1))
-        
+
         var windowStartMs = Date().timeIntervalSince1970 * 1000.0
         var windowFrames = 0
         var windowBytes: Int64 = 0
-        
+
         timer.setEventHandler { [weak self] in
             guard let self = self else { return }
-            
+
             var unit: QueuedAccessUnit? = nil
             self.lock.lock()
             if self.running && !self.queue.isEmpty {
                 unit = self.queue.removeFirst()
             }
             self.lock.unlock()
-            
+
             if let unit = unit {
                 let packets = self.packetizer.packetize(accessUnit: unit.annexB, ptsUs: unit.ptsUs)
                 for packet in packets {
                     self.lock.lock()
                     let conn = self.connection
                     self.lock.unlock()
-                    
+
                     conn?.send(content: packet, completion: .contentProcessed({ error in
                         if error == nil {
                             self.lock.lock()
@@ -154,7 +154,7 @@ public class UdpStreamSender {
                     windowFrames += 1
                 }
             }
-            
+
             let nowMs = Date().timeIntervalSince1970 * 1000.0
             let elapsedMs = nowMs - windowStartMs
             if elapsedMs >= 1000.0 {
@@ -164,7 +164,7 @@ public class UdpStreamSender {
                 let totalBytes = self.bytesSent
                 let totalDropped = self.droppedFrames
                 self.lock.unlock()
-                
+
                 let stats = Stats(
                     framesSent: totalFrames,
                     packetsSent: totalPackets,
@@ -173,17 +173,17 @@ public class UdpStreamSender {
                     fps: Int(Double(windowFrames) * 1000.0 / elapsedMs),
                     mbps: Double(windowBytes) * 8.0 * 1000.0 / (elapsedMs * 1000000.0)
                 )
-                
+
                 windowStartMs = nowMs
                 windowFrames = 0
                 windowBytes = 0
-                
+
                 DispatchQueue.main.async {
                     self.onStats?(stats)
                 }
             }
         }
-        
+
         self.timer = timer
         timer.resume()
     }

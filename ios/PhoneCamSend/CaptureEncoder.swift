@@ -3,6 +3,17 @@ import AVFoundation
 import VideoToolbox
 import CoreMedia
 
+public enum VideoCodec: String, Codable, CaseIterable {
+    case hevc = "HEVC"
+    case h264 = "H.264"
+    case mjpeg = "MJPEG"
+}
+
+public enum CameraPosition: String, Codable, CaseIterable {
+    case back = "Back Camera"
+    case front = "Front Camera"
+}
+
 public protocol CaptureEncoderDelegate: AnyObject {
     func captureEncoderDidOutputAccessUnit(_ encoder: CaptureEncoder, data: Data, ptsUs: Int64, isKeyFrame: Bool)
     func captureEncoderDidError(_ encoder: CaptureEncoder, message: String)
@@ -10,39 +21,50 @@ public protocol CaptureEncoderDelegate: AnyObject {
 
 public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     public weak var delegate: CaptureEncoderDelegate?
-    
+
     private var captureSession: AVCaptureSession?
     private var compressionSession: VTCompressionSession?
     private let queue = DispatchQueue(label: "com.phonecam.stream4k.capture")
-    
+
     private var width: Int = 1920
     private var height: Int = 1080
     private var fps: Int = 60
     private var bitrateBps: Int = 12_000_000
-    
+    public private(set) var codec: VideoCodec = .hevc
+    public private(set) var cameraPosition: CameraPosition = .back
+
     private var isStreaming = false
     private let lock = NSLock()
-    
+
     public init(delegate: CaptureEncoderDelegate? = nil) {
         self.delegate = delegate
         super.init()
     }
-    
-    public func configure(width: Int, height: Int, fps: Int, bitrateBps: Int) {
+
+    public func configure(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int,
+        codec: VideoCodec = .hevc,
+        cameraPosition: CameraPosition = .back
+    ) {
         lock.lock()
         defer { lock.unlock() }
         self.width = width
         self.height = height
         self.fps = fps
         self.bitrateBps = bitrateBps
+        self.codec = codec
+        self.cameraPosition = cameraPosition
     }
-    
+
     public func start() {
         lock.lock()
         defer { lock.unlock() }
         guard !isStreaming else { return }
         isStreaming = true
-        
+
         queue.async { [weak self] in
             guard let self = self else { return }
             self.setupCapture()
@@ -52,13 +74,13 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
             #endif
         }
     }
-    
+
     public func stop() {
         lock.lock()
         defer { lock.unlock() }
         guard isStreaming else { return }
         isStreaming = false
-        
+
         queue.async { [weak self] in
             guard let self = self else { return }
             #if !targetEnvironment(simulator)
@@ -68,18 +90,18 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
             self.teardownEncoder()
         }
     }
-    
+
     public func setBitrate(_ bitrateBps: Int) {
         lock.lock()
         self.bitrateBps = bitrateBps
         let session = compressionSession
         lock.unlock()
-        
+
         guard let session = session else { return }
         var bitrate = Int32(bitrateBps)
         let bitrateNum = CFNumberCreate(kCFAllocatorDefault, .sInt32Type, &bitrate)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrateNum)
-        
+
         var byteLimit = Int64(Double(bitrateBps) * 1.5 / 8.0)
         var duration: Double = 1.0
         let limitArrayValues: [CFNumber?] = [
@@ -89,36 +111,37 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         let limitArray = limitArrayValues as CFArray
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limitArray)
     }
-    
+
     public func requestKeyFrame() {
         lock.lock()
         forceKeyFrameFlag = true
         lock.unlock()
     }
-    
+
     private var forceKeyFrameFlag = false
-    
+
     private func setupCapture() {
         #if targetEnvironment(simulator)
         print("CaptureEncoder: Running in simulator, AVCaptureSession will not be started.")
         #else
         let session = AVCaptureSession()
         session.beginConfiguration()
-        
-        guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
-            delegate?.captureEncoderDidError(self, message: "No back camera available")
+
+        let position: AVCaptureDevice.Position = (self.cameraPosition == .front) ? .front : .back
+        guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) ?? AVCaptureDevice.default(for: .video) else {
+            delegate?.captureEncoderDidError(self, message: "No \(self.cameraPosition.rawValue) available")
             return
         }
-        
+
         do {
             let input = try AVCaptureDeviceInput(device: camera)
             if session.canAddInput(input) {
                 session.addInput(input)
             }
-            
+
             var bestFormat: AVCaptureDevice.Format? = nil
             var bestFrameRateRange: AVFrameRateRange? = nil
-            
+
             for format in camera.formats {
                 let desc = format.formatDescription
                 let dims = CMVideoFormatDescriptionGetDimensions(desc)
@@ -133,7 +156,7 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                 }
                 if bestFormat != nil { break }
             }
-            
+
             if let format = bestFormat, let range = bestFrameRateRange {
                 try camera.lockForConfiguration()
                 camera.activeFormat = format
@@ -141,14 +164,14 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                 camera.activeVideoMaxFrameDuration = range.minFrameDuration
                 camera.unlockForConfiguration()
             }
-            
+
             let output = AVCaptureVideoDataOutput()
             output.alwaysDiscardsLateVideoFrames = true
             output.setSampleBufferDelegate(self, queue: queue)
             if session.canAddOutput(output) {
                 session.addOutput(output)
             }
-            
+
             session.commitConfiguration()
             self.captureSession = session
         } catch {
@@ -156,34 +179,44 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         }
         #endif
     }
-    
+
     private func setupEncoder() {
         teardownEncoder()
-        
+
         #if targetEnvironment(simulator)
         print("CaptureEncoder: Running in simulator, VTCompressionSession will not be created.")
         #else
         let width = self.width
         let height = self.height
-        
+
         var compressionSessionOut: VTCompressionSession?
-        
+
         let encoderCallback: VTCompressionOutputCallback = { outputCallbackRefCon, sourceFrameRefCon, status, infoFlags, sampleBuffer in
             guard status == noErr, let sampleBuffer = sampleBuffer else {
                 return
             }
-            
+
             let encoder = Unmanaged<CaptureEncoder>.fromOpaque(outputCallbackRefCon!).takeUnretainedValue()
             encoder.handleEncodedFrame(sampleBuffer)
         }
-        
+
         let selfPointer = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        
+
+        let codecType: CMVideoCodecType
+        switch self.codec {
+        case .hevc:
+            codecType = kCMVideoCodecType_HEVC
+        case .h264:
+            codecType = kCMVideoCodecType_H264
+        case .mjpeg:
+            codecType = kCMVideoCodecType_JPEG
+        }
+
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: Int32(width),
             height: Int32(height),
-            codecType: kCMVideoCodecType_HEVC,
+            codecType: codecType,
             encoderSpecification: nil,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
@@ -191,42 +224,47 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
             refcon: selfPointer,
             compressionSessionOut: &compressionSessionOut
         )
-        
+
         guard status == noErr, let session = compressionSessionOut else {
             delegate?.captureEncoderDidError(self, message: "VTCompressionSessionCreate failed: \(status)")
             return
         }
-        
+
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
-        
+
+        if self.codec == .hevc {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        } else if self.codec == .h264 {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        }
+
         var bitrate = Int32(self.bitrateBps)
         let bitrateNum = CFNumberCreate(kCFAllocatorDefault, .sInt32Type, &bitrate)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrateNum)
-        
+
         var maxKeyframeInterval = Int32(self.fps * 2)
         let keyframeNum = CFNumberCreate(kCFAllocatorDefault, .sInt32Type, &maxKeyframeInterval)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: keyframeNum)
-        
+
         #if os(iOS)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
         #endif
-        
+
         VTCompressionSessionPrepareToEncodeFrames(session)
         self.compressionSession = session
         #endif
     }
-    
+
     private func teardownEncoder() {
         if let session = compressionSession {
             VTCompressionSessionInvalidate(session)
             self.compressionSession = nil
         }
     }
-    
+
     public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        
+
         lock.lock()
         let session = compressionSession
         let forceKeyFrame = forceKeyFrameFlag
@@ -234,16 +272,16 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
             forceKeyFrameFlag = false
         }
         lock.unlock()
-        
+
         guard let activeSession = session else { return }
-        
+
         let presentationTimestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         var frameOptions: CFDictionary? = nil
         if forceKeyFrame {
             let key = kVTEncodeFrameOptionKey_ForceKeyFrame
             frameOptions = [key: kCFBooleanTrue] as CFDictionary
         }
-        
+
         VTCompressionSessionEncodeFrame(
             activeSession,
             imageBuffer: imageBuffer,
@@ -254,7 +292,7 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
             infoFlagsOut: nil
         )
     }
-    
+
     private func handleEncodedFrame(_ sampleBuffer: CMSampleBuffer) {
         var isKeyFrame = false
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
@@ -266,18 +304,24 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                 isKeyFrame = true
             }
         }
-        
+
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ptsUs = Int64(pts.seconds * 1_000_000.0)
-        
+
         guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-        
+
         var length = 0
         var dataPointer: UnsafeMutablePointer<Int8>?
         let status = CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &dataPointer)
-        
+
         guard status == noErr, let rawData = dataPointer else { return }
-        
+
+        if self.codec == .mjpeg {
+            let mjpegData = Data(bytes: rawData, count: length)
+            delegate?.captureEncoderDidOutputAccessUnit(self, data: mjpegData, ptsUs: ptsUs, isKeyFrame: true)
+            return
+        }
+
         var annexB = Data()
         var offset = 0
         while offset < length {
@@ -286,7 +330,7 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
             memcpy(&nalLength, ptr, 4)
             nalLength = CFSwapInt32BigToHost(nalLength)
             offset += 4
-            
+
             if offset + Int(nalLength) <= length {
                 let startCode = Data([0x00, 0x00, 0x00, 0x01])
                 annexB.append(startCode)
@@ -297,44 +341,74 @@ public class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                 break
             }
         }
-        
+
         if isKeyFrame, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
             var parameterSets = Data()
-            var parameterSetCount = 0
-            
-            let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                formatDesc,
-                parameterSetIndex: 0,
-                parameterSetPointerOut: nil,
-                parameterSetSizeOut: nil,
-                parameterSetCountOut: &parameterSetCount,
-                nalUnitHeaderLengthOut: nil
-            )
-            
-            if status == noErr {
-                for i in 0..<parameterSetCount {
-                    var parameterSetPointer: UnsafePointer<UInt8>?
-                    var parameterSetSize = 0
-                    let psStatus = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                        formatDesc,
-                        parameterSetIndex: i,
-                        parameterSetPointerOut: &parameterSetPointer,
-                        parameterSetSizeOut: &parameterSetSize,
-                        parameterSetCountOut: nil,
-                        nalUnitHeaderLengthOut: nil
-                    )
-                    if psStatus == noErr, let ptr = parameterSetPointer {
-                        parameterSets.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
-                        parameterSets.append(ptr, count: parameterSetSize)
+            if self.codec == .hevc {
+                var parameterSetCount = 0
+                let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                    formatDesc,
+                    parameterSetIndex: 0,
+                    parameterSetPointerOut: nil,
+                    parameterSetSizeOut: nil,
+                    parameterSetCountOut: &parameterSetCount,
+                    nalUnitHeaderLengthOut: nil
+                )
+
+                if status == noErr {
+                    for i in 0..<parameterSetCount {
+                        var parameterSetPointer: UnsafePointer<UInt8>?
+                        var parameterSetSize = 0
+                        let psStatus = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                            formatDesc,
+                            parameterSetIndex: i,
+                            parameterSetPointerOut: &parameterSetPointer,
+                            parameterSetSizeOut: &parameterSetSize,
+                            parameterSetCountOut: nil,
+                            nalUnitHeaderLengthOut: nil
+                        )
+                        if psStatus == noErr, let ptr = parameterSetPointer {
+                            parameterSets.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+                            parameterSets.append(ptr, count: parameterSetSize)
+                        }
+                    }
+                }
+            } else if self.codec == .h264 {
+                var parameterSetCount = 0
+                let status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    formatDesc,
+                    parameterSetIndex: 0,
+                    parameterSetPointerOut: nil,
+                    parameterSetSizeOut: nil,
+                    parameterSetCountOut: &parameterSetCount,
+                    nalUnitHeaderLengthOut: nil
+                )
+
+                if status == noErr {
+                    for i in 0..<parameterSetCount {
+                        var parameterSetPointer: UnsafePointer<UInt8>?
+                        var parameterSetSize = 0
+                        let psStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                            formatDesc,
+                            parameterSetIndex: i,
+                            parameterSetPointerOut: &parameterSetPointer,
+                            parameterSetSizeOut: &parameterSetSize,
+                            parameterSetCountOut: nil,
+                            nalUnitHeaderLengthOut: nil
+                        )
+                        if psStatus == noErr, let ptr = parameterSetPointer {
+                            parameterSets.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+                            parameterSets.append(ptr, count: parameterSetSize)
+                        }
                     }
                 }
             }
-            
+
             if !parameterSets.isEmpty {
                 annexB = parameterSets + annexB
             }
         }
-        
+
         delegate?.captureEncoderDidOutputAccessUnit(self, data: annexB, ptsUs: ptsUs, isKeyFrame: isKeyFrame)
     }
 }

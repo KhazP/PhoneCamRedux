@@ -66,12 +66,12 @@ final class PhoneCamSendTests: XCTestCase {
         let packetizer = RtpSwiftPacketizer()
         let slice = nal(type: 19, size: 10)
 
-        let packets = packetizer.packetize(accessUnit: annexB(slice), ptsUs: 0)
+        let packets = packetizer.packetize(accessUnit: annexB(slice), ptsUs: 1000)
 
         XCTAssertEqual(packets.count, 1)
         let packet = packets[0]
         XCTAssertEqual(packet.count, RtpSwiftPacketizer.rtpHeaderSize + slice.count)
-        XCTAssertEqual(packet[0], 0x80)
+        XCTAssertEqual(packet[0], 0x90) // V=2, X=1 (header extension)
         XCTAssertEqual(packet[1] & 0x7F, RtpSwiftPacketizer.payloadType)
         XCTAssertTrue((packet[1] & 0x80) != 0) // marker bit set
         XCTAssertEqual(packet[2], 0x1F) // initial sequence number 0x1F00
@@ -80,6 +80,13 @@ final class PhoneCamSendTests: XCTestCase {
         XCTAssertEqual(packet[9], 0x43)
         XCTAssertEqual(packet[10], 0x4B)
         XCTAssertEqual(packet[11], 0x36)
+        // Extension header
+        XCTAssertEqual(packet[12], 0xBE)
+        XCTAssertEqual(packet[13], 0xDE)
+        XCTAssertEqual(packet[14], 0x00)
+        XCTAssertEqual(packet[15], 0x01)
+        let tsUs = (Int64(packet[16]) << 24) | (Int64(packet[17]) << 16) | (Int64(packet[18]) << 8) | Int64(packet[19])
+        XCTAssertEqual(tsUs, 1000)
         XCTAssertEqual(packet.subdata(in: RtpSwiftPacketizer.rtpHeaderSize..<packet.count), slice)
     }
 
@@ -92,15 +99,15 @@ final class PhoneCamSendTests: XCTestCase {
         XCTAssertEqual(packets.count, 4)
         for packet in packets {
             XCTAssertTrue(packet.count <= 1400)
-            let fuIndicatorType = (packet[12] >> 1) & 0x3F
+            let fuIndicatorType = (packet[20] >> 1) & 0x3F
             XCTAssertEqual(Int(fuIndicatorType), RtpSwiftPacketizer.nalTypeFu)
-            XCTAssertEqual(packet[13], slice[1])
+            XCTAssertEqual(packet[21], slice[1])
         }
-        
-        XCTAssertEqual(packets[0][14], 0x80 | 19)
-        XCTAssertEqual(packets[1][14], 19)
-        XCTAssertEqual(packets[2][14], 19)
-        XCTAssertEqual(packets[3][14], 0x40 | 19)
+
+        XCTAssertEqual(packets[0][22], 0x80 | 19)
+        XCTAssertEqual(packets[1][22], 19)
+        XCTAssertEqual(packets[2][22], 19)
+        XCTAssertEqual(packets[3][22], 0x40 | 19)
 
         var reassembled = Data()
         for packet in packets {
@@ -218,22 +225,22 @@ final class PhoneCamSendTests: XCTestCase {
         XCTAssertEqual(bytes[0], 0x80) // V=2
         XCTAssertEqual(bytes[1] & 0x7F, 96) // PT=96
         XCTAssertEqual(bytes[1] & 0x80, 0) // Marker bit should be 0
-        
+
         let seq = (Int(bytes[2]) << 8) | Int(bytes[3])
         XCTAssertEqual(seq, 0x1F00)
-        
+
         let ts = (UInt64(bytes[4]) << 24) |
                  (UInt64(bytes[5]) << 16) |
                  (UInt64(bytes[6]) << 8) |
                  UInt64(bytes[7])
         XCTAssertEqual(ts, 320000)
-        
+
         let ssrc = (UInt64(bytes[8]) << 24) |
                    (UInt64(bytes[9]) << 16) |
                    (UInt64(bytes[10]) << 8) |
                    UInt64(bytes[11])
         XCTAssertEqual(ssrc, 0x50434B36)
-        
+
         let nalHeader0 = bytes[12]
         let nalHeader1 = bytes[13]
         XCTAssertEqual(Int((nalHeader0 >> 1) & 0x3F), 32) // VPS type
@@ -246,15 +253,15 @@ final class PhoneCamSendTests: XCTestCase {
         XCTAssertEqual(bytes[0], 0x80) // V=2
         XCTAssertEqual(bytes[1] & 0x7F, 96)
         XCTAssertEqual(bytes[1] & 0x80, 0) // Marker = 0
-        
+
         let seq = (Int(bytes[2]) << 8) | Int(bytes[3])
         XCTAssertEqual(seq, 0x1F01)
-        
+
         let fuInd0 = bytes[12]
         let fuInd1 = bytes[13]
         XCTAssertEqual(Int((fuInd0 >> 1) & 0x3F), 49) // FU NAL type
         XCTAssertEqual(fuInd1, 1)
-        
+
         let fuHdr = bytes[14]
         XCTAssertTrue((fuHdr & 0x80) != 0) // Start bit set
         XCTAssertFalse((fuHdr & 0x40) != 0) // End bit not set
@@ -267,18 +274,124 @@ final class PhoneCamSendTests: XCTestCase {
         XCTAssertEqual(bytes[0], 0x80) // V=2
         XCTAssertEqual(bytes[1] & 0x7F, 96)
         XCTAssertTrue((bytes[1] & 0x80) != 0) // Marker = 1
-        
+
         let seq = (Int(bytes[2]) << 8) | Int(bytes[3])
         XCTAssertEqual(seq, 0x1F02)
-        
+
         let fuInd0 = bytes[12]
         let fuInd1 = bytes[13]
         XCTAssertEqual(Int((fuInd0 >> 1) & 0x3F), 49) // FU NAL type
         XCTAssertEqual(fuInd1, 1)
-        
+
         let fuHdr = bytes[14]
         XCTAssertFalse((fuHdr & 0x80) != 0) // Start bit not set
         XCTAssertTrue((fuHdr & 0x40) != 0) // End bit set
         XCTAssertEqual(fuHdr & 0x3F, 19) // original NAL unit type 19
+    }
+
+    func testR1ConformanceRtpTimestampExt() throws {
+        let bytes = try readHexFile("docs/protocol-vectors/rtp_timestamp_ext.hex")
+        XCTAssertTrue(bytes.count >= 20)
+        XCTAssertEqual(bytes[0], 0x90) // V=2, X=1 (Extension bit set)
+        XCTAssertEqual(bytes[1] & 0x7F, 96) // PT=96
+
+        let seq = (Int(bytes[2]) << 8) | Int(bytes[3])
+        XCTAssertEqual(seq, 8000)
+
+        let prof = (UInt16(bytes[12]) << 8) | UInt16(bytes[13])
+        XCTAssertEqual(prof, 0xBEDE)
+
+        let len = (UInt16(bytes[14]) << 8) | UInt16(bytes[15])
+        XCTAssertEqual(len, 1)
+
+        XCTAssertEqual(bytes[16], 0x13)
+    }
+
+    func testR1ConformanceFeedbackBinarySpec() throws {
+        let bytes = try readHexFile("docs/protocol-vectors/feedback_binary_spec.hex")
+        XCTAssertEqual(bytes.count, 32)
+        XCTAssertEqual(bytes[0], UInt8(ascii: "F"))
+        XCTAssertEqual(bytes[1], UInt8(ascii: "B"))
+        XCTAssertEqual(bytes[2], 1) // Version
+        XCTAssertEqual(bytes[3], 1) // Type
+    }
+
+    func testR1ConformanceFeedbackExtendedJson() throws {
+        let bytes = try readHexFile("docs/protocol-vectors/feedback_extended_json.hex")
+        let jsonStr = String(data: bytes, encoding: .utf8)!
+        XCTAssertTrue(jsonStr.contains("\"version\":\"1.1\""))
+        XCTAssertTrue(jsonStr.contains("\"type\":\"feedback\""))
+        XCTAssertTrue(jsonStr.contains("\"congestion_state\":\"normal\""))
+    }
+
+    func testR1ConformanceLadder1080p30Connect() throws {
+        let bytes = try readHexFile("docs/protocol-vectors/ladder_1080p30_connect.hex")
+        let jsonStr = String(data: bytes, encoding: .utf8)!
+        XCTAssertTrue(jsonStr.contains("\"type\":\"connect\""))
+        XCTAssertTrue(jsonStr.contains("\"width\":1920"))
+        XCTAssertTrue(jsonStr.contains("\"height\":1080"))
+        XCTAssertTrue(jsonStr.contains("\"fps\":30"))
+    }
+
+    func testH264PacketizationSingleNalAndFuA() {
+        let packetizer = RtpSwiftPacketizer(mtu: 1400, codec: .h264)
+
+        // Single NAL (type 5 - IDR)
+        let singleNalData = Data([0x65, 0x01, 0x02, 0x03])
+        let packetsSingle = packetizer.packetize(accessUnit: annexB(singleNalData), ptsUs: 5000)
+        XCTAssertEqual(packetsSingle.count, 1)
+        XCTAssertEqual(packetsSingle[0][RtpSwiftPacketizer.rtpHeaderSize], 0x65)
+        XCTAssertTrue((packetsSingle[0][1] & 0x80) != 0) // Marker bit
+
+        // Large NAL -> FU-A fragmentation
+        var largeNalBytes = Data(repeating: 0xAA, count: 3000)
+        largeNalBytes[0] = 0x65 // NAL header: type 5 (IDR), NRI 3
+        let packetsFu = packetizer.packetize(accessUnit: annexB(largeNalBytes), ptsUs: 6000)
+        XCTAssertTrue(packetsFu.count > 1)
+
+        let fuInd = packetsFu[0][RtpSwiftPacketizer.rtpHeaderSize]
+        let fuHdr = packetsFu[0][RtpSwiftPacketizer.rtpHeaderSize + 1]
+        XCTAssertEqual(fuInd & 0x1F, UInt8(RtpSwiftPacketizer.h264NalTypeFuA)) // FU-A type 28
+        XCTAssertTrue((fuHdr & 0x80) != 0) // Start bit
+        XCTAssertEqual(fuHdr & 0x1F, 5) // Original NAL type 5
+
+        let lastFuHdr = packetsFu.last![RtpSwiftPacketizer.rtpHeaderSize + 1]
+        XCTAssertTrue((lastFuHdr & 0x40) != 0) // End bit
+        XCTAssertTrue((packetsFu.last![1] & 0x80) != 0) // Marker bit on last packet
+    }
+
+    func testH264AudNalsAreDropped() {
+        let packetizer = RtpSwiftPacketizer(codec: .h264)
+        let audNal = Data([0x09, 0xF0]) // H.264 AUD type 9
+        let sliceNal = Data([0x65, 0x11, 0x22])
+
+        let packets = packetizer.packetize(accessUnit: annexB(audNal, sliceNal), ptsUs: 1000)
+        XCTAssertEqual(packets.count, 1)
+        XCTAssertEqual(packets[0].subdata(in: RtpSwiftPacketizer.rtpHeaderSize..<packets[0].count), sliceNal)
+    }
+
+    func testMjpegPacketization() {
+        let packetizer = RtpSwiftPacketizer(mtu: 500, codec: .mjpeg)
+        let jpegFrame = Data(repeating: 0xFF, count: 1200)
+
+        let packets = packetizer.packetize(accessUnit: jpegFrame, ptsUs: 2000)
+        XCTAssertEqual(packets.count, 3)
+        XCTAssertFalse((packets[0][1] & 0x80) != 0)
+        XCTAssertFalse((packets[1][1] & 0x80) != 0)
+        XCTAssertTrue((packets[2][1] & 0x80) != 0) // Marker set on last chunk
+    }
+
+    func testControlClientH264AndMjpegLadders() {
+        let client = ControlClient()
+        XCTAssertNotNil(client.availableLadders.first(where: { $0.codec == .h264 }))
+        XCTAssertNotNil(client.availableLadders.first(where: { $0.codec == .mjpeg }))
+        XCTAssertNotNil(client.availableLadders.first(where: { $0.codec == .hevc }))
+    }
+
+    func testCaptureEncoderConfiguration() {
+        let encoder = CaptureEncoder()
+        encoder.configure(width: 1920, height: 1080, fps: 30, bitrateBps: 8_000_000, codec: .h264, cameraPosition: .front)
+        XCTAssertEqual(encoder.codec, .h264)
+        XCTAssertEqual(encoder.cameraPosition, .front)
     }
 }

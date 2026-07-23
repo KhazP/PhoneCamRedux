@@ -16,6 +16,10 @@
 		1A1100072C4BAA0700111111 /* UdpStreamSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A1100172C4BAA0700111111 /* UdpStreamSender.swift */; };
 		1A1100082C4BAA0800111111 /* PhoneCamSendTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A1100182C4BAA0800111111 /* PhoneCamSendTests.swift */; };
 		1A1100092C4BAA0900111111 /* RtpSwiftPacketizer.swift in Sources for Tests */ = {isa = PBXBuildFile; fileRef = 1A1100142C4BAA0400111111 /* RtpSwiftPacketizer.swift */; };
+		1A11000A2C4BAA0A00111111 /* CaptureEncoder.swift in Sources for Tests */ = {isa = PBXBuildFile; fileRef = 1A1100132C4BAA0300111111 /* CaptureEncoder.swift */; };
+		1A11000B2C4BAA0B00111111 /* ControlClient.swift in Sources for Tests */ = {isa = PBXBuildFile; fileRef = 1A1100152C4BAA0500111111 /* ControlClient.swift */; };
+		1A11000C2C4BAA0C00111111 /* StreamController.swift in Sources for Tests */ = {isa = PBXBuildFile; fileRef = 1A1100162C4BAA0600111111 /* StreamController.swift */; };
+		1A11000D2C4BAA0D00111111 /* UdpStreamSender.swift in Sources for Tests */ = {isa = PBXBuildFile; fileRef = 1A1100172C4BAA0700111111 /* UdpStreamSender.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -192,6 +196,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				1A1100092C4BAA0900111111 /* RtpSwiftPacketizer.swift in Sources for Tests */,
+				1A11000A2C4BAA0A00111111 /* CaptureEncoder.swift in Sources for Tests */,
+				1A11000B2C4BAA0B00111111 /* ControlClient.swift in Sources for Tests */,
+				1A11000C2C4BAA0C00111111 /* StreamController.swift in Sources for Tests */,
+				1A11000D2C4BAA0D00111111 /* UdpStreamSender.swift in Sources for Tests */,
 				1A1100082C4BAA0800111111 /* PhoneCamSendTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
