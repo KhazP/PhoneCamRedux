@@ -1,0 +1,1 @@
+{"version":"1.1","type":"feedback","seq":1024,"loss_fraction":0.015,"jitter_ms":4.5,"nack_rate":12.0,"rtt_ms":18.5,"arrival_delta_ms":1.2,"congestion_state":"normal","timestamp_echo":34567890}

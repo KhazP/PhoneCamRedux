@@ -29,3 +29,22 @@ DO NOT CHEAT. All implementations must be genuine. DO NOT hardcode test results,
 
 Your working directory is `/Users/alpyalay/Documents/GitHub/PhoneCamRedux/.agents/worker_docs`.
 Please write your handoff report to `/Users/alpyalay/Documents/GitHub/PhoneCamRedux/.agents/worker_docs/handoff.md` and send a message when done.
+
+## 2026-07-21T19:01:07Z
+You are Worker Docs for Round 1 of PhoneCamRedux 4K60 continuous improvement.
+Your working directory is C:\Users\alpya\Documents\GitHub\PhoneCamRedux\.agents\worker_docs.
+
+MANDATORY INTEGRITY WARNING:
+DO NOT CHEAT. All implementations must be genuine. DO NOT hardcode test results, create dummy/facade implementations, or circumvent the intended task. A Forensic Auditor will independently verify your work. Integrity violations WILL be detected and your work WILL be rejected.
+
+Instructions:
+1. Read the handoffs from worker_protocol, worker_desktop, worker_senders, challenger_r1, and auditor_r1.
+2. Update docs/verification-4k60.md to document the verified Round 1 measurements and fixes:
+   - Document D3D11 NV12 plane copy fix and TexturePool race fix in desktop/windows/src/main.cpp.
+   - Document NACK ring buffer expansion from 256 to 4,096 packets in android/ and ios/.
+   - Document 4-tier ABR bitrate ladder (4K60 @ 35M, 4K30 @ 20M, 1080p60 @ 12M, 1080p30 @ 6M) step-down and step-up rules.
+   - Document 32-byte binary wire feedback format and IEEE 802.3 CRC32 verification (vector feedback_binary_spec.hex CRC 0xFB79753C).
+   - Document p50/p95 capture-to-render latency percentile tracking implementation.
+   - Include exact execution commands for tests (ctest, gradlew test, xcodebuild test) and environment details.
+3. Write C:\Users\alpya\Documents\GitHub\PhoneCamRedux\.agents\worker_docs\handoff.md detailing your documentation updates.
+4. Send a message to orchestrator parent (140e8365-9979-4335-b492-a2a7614f2a39) reporting completion.
