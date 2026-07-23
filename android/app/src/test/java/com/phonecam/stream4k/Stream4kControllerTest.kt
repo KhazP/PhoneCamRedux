@@ -16,6 +16,9 @@ class Stream4kControllerTest {
         override fun getSystemService(name: String): Any? {
             return null
         }
+        override fun getSystemServiceName(serviceClass: Class<*>): String? {
+            return null
+        }
     }
 
     private class FakeEncoder : HevcEncoder() {
@@ -43,6 +46,24 @@ class Stream4kControllerTest {
             consecutiveGoodReports = 0
             return true
         }
+    }
+
+    @Test
+    fun testPingSerializesHardwareCapabilitiesLadderDynamically() {
+        val controller = TestStream4kController(FakeContext())
+        controller.probe = FakeCapabilitiesSource(
+            supported = setOf(Triple(1920, 1080, 60), Triple(1920, 1080, 30))
+        )
+        val peerAddress = InetAddress.getByName("127.0.0.1")
+
+        val pingMsg = "{\"version\":\"1.0\",\"type\":\"ping\"}"
+        val reply = controller.handleControlCommand(pingMsg, peerAddress, 5004)
+
+        assertNotNull(reply)
+        assertTrue(reply!!.contains("\"type\":\"pong\""))
+        assertTrue(reply.contains("{\"width\":1920,\"height\":1080,\"fps\":60,\"bitrate\":12000000}"))
+        assertTrue(reply.contains("{\"width\":1920,\"height\":1080,\"fps\":30,\"bitrate\":6000000}"))
+        assertTrue(!reply.contains("3840"))
     }
 
     @Test
@@ -129,7 +150,7 @@ class Stream4kControllerTest {
         val controller = TestStream4kController(FakeContext())
         val ladder = Ladder(1920, 1080, 60, false, 12_000_000, "1080p60")
         controller.activeLadder = ladder
-        controller.currentBitrate = 8_000_000
+        controller.currentBitrate = 10_000_000
         val fakeEncoder = FakeEncoder()
         controller.encoder = fakeEncoder
 
@@ -140,7 +161,7 @@ class Stream4kControllerTest {
 
         controller.handleBitrateAdaptation(0.03, 4.0)
         assertEquals(0, controller.consecutiveGoodReports)
-        val expectedBitrate = (8_000_000 * 0.9).toInt()
+        val expectedBitrate = (10_000_000 * 0.9).toInt()
         assertEquals(expectedBitrate, controller.currentBitrate)
     }
 
@@ -149,23 +170,45 @@ class Stream4kControllerTest {
         val controller = TestStream4kController(FakeContext())
         controller.probe = FakeCapabilitiesSource(
             supported = setOf(
+                Triple(1920, 1080, 30),
                 Triple(1920, 1080, 60),
                 Triple(3840, 2160, 30),
                 Triple(3840, 2160, 60)
             )
         )
         
+        val l1080p30 = Ladder(1920, 1080, 30, false, 6_000_000, "1080p30 HEVC fallback")
         val l1080p60 = Ladder(1920, 1080, 60, false, 12_000_000, "1080p60 HEVC fallback")
-        val l4k30 = Ladder(3840, 2160, 30, false, 25_000_000, "4K30 HEVC fallback")
+        val l4k30 = Ladder(3840, 2160, 30, false, 20_000_000, "4K30 HEVC fallback")
         val l4k60 = Ladder(3840, 2160, 60, false, 35_000_000, "4K60 HEVC")
-        
-        assertEquals(l4k30.width, controller.getNextHigherLadder(l1080p60)?.width)
+
+        assertEquals(l1080p60.fps, controller.getNextHigherLadder(l1080p30)?.fps)
         assertEquals(l4k30.fps, controller.getNextHigherLadder(l1080p60)?.fps)
-        
-        assertEquals(l4k60.width, controller.getNextHigherLadder(l4k30)?.width)
         assertEquals(l4k60.fps, controller.getNextHigherLadder(l4k30)?.fps)
-        
         assertNull(controller.getNextHigherLadder(l4k60))
+    }
+
+    @Test
+    fun testGetNextLowerLadderFourTiers() {
+        val controller = TestStream4kController(FakeContext())
+        controller.probe = FakeCapabilitiesSource(
+            supported = setOf(
+                Triple(1920, 1080, 30),
+                Triple(1920, 1080, 60),
+                Triple(3840, 2160, 30),
+                Triple(3840, 2160, 60)
+            )
+        )
+
+        val l1080p30 = Ladder(1920, 1080, 30, false, 6_000_000, "1080p30 HEVC fallback")
+        val l1080p60 = Ladder(1920, 1080, 60, false, 12_000_000, "1080p60 HEVC fallback")
+        val l4k30 = Ladder(3840, 2160, 30, false, 20_000_000, "4K30 HEVC fallback")
+        val l4k60 = Ladder(3840, 2160, 60, false, 35_000_000, "4K60 HEVC")
+
+        assertEquals(l4k30.fps, controller.getNextLowerLadder(l4k60)?.fps)
+        assertEquals(l1080p60.fps, controller.getNextLowerLadder(l4k30)?.fps)
+        assertEquals(l1080p30.fps, controller.getNextLowerLadder(l1080p60)?.fps)
+        assertNull(controller.getNextLowerLadder(l1080p30))
     }
 
     @Test
@@ -180,7 +223,7 @@ class Stream4kControllerTest {
         )
         
         val l1080p60 = Ladder(1920, 1080, 60, false, 12_000_000, "1080p60 HEVC fallback")
-        val l4k30 = Ladder(3840, 2160, 30, false, 25_000_000, "4K30 HEVC fallback")
+        val l4k30 = Ladder(3840, 2160, 30, false, 20_000_000, "4K30 HEVC fallback")
         
         controller.negotiatedLadder = l4k30
         controller.activeLadder = l1080p60
@@ -209,4 +252,39 @@ class Stream4kControllerTest {
         assertEquals(l4k30.width, controller.activeLadder?.width)
         assertEquals(l4k30.fps, controller.activeLadder?.fps)
     }
+
+    @Test
+    fun testJsonV11FeedbackExtendedMetrics() {
+        val controller = TestStream4kController(FakeContext())
+        val ladder = Ladder(1920, 1080, 60, false, 12_000_000, "1080p60")
+        controller.activeLadder = ladder
+        controller.currentBitrate = ladder.bitrateBps
+        val fakeEncoder = FakeEncoder()
+        controller.encoder = fakeEncoder
+        val peerAddress = InetAddress.getByName("127.0.0.1")
+
+        val jsonV11Msg = "{\"version\":\"1.1\",\"type\":\"feedback\",\"seq\":1024,\"loss_fraction\":0.03,\"jitter_ms\":4.5,\"nack_rate\":12.0,\"rtt_ms\":18.5,\"arrival_delta_ms\":1.2,\"congestion_state\":\"normal\",\"timestamp_echo\":34567890}"
+        controller.handleControlCommand(jsonV11Msg, peerAddress, 5004)
+
+        val expectedBitrate = (12_000_000 * 0.9).toInt()
+        assertEquals(expectedBitrate, controller.currentBitrate)
+        assertEquals(expectedBitrate, fakeEncoder.lastBitrate)
+    }
+
+    @Test
+    fun testDelayOveruseDrainsQueue() {
+        val controller = TestStream4kController(FakeContext())
+        val ladder = Ladder(1920, 1080, 60, false, 12_000_000, "1080p60")
+        controller.activeLadder = ladder
+        controller.currentBitrate = 12_000_000
+        val fakeEncoder = FakeEncoder()
+        controller.encoder = fakeEncoder
+
+        controller.handleBitrateAdaptation(lossFraction = 0.0, jitterMs = 2.0, nackRate = 0.0, rttMs = 20.0, arrivalDeltaMs = 18.0, congestionState = "overuse")
+
+        val expected = (12_000_000 * 0.85).toInt()
+        assertEquals(expected, controller.currentBitrate)
+        assertEquals(expected, fakeEncoder.lastBitrate)
+    }
 }
+

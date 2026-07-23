@@ -1,8 +1,36 @@
 # PhoneCamRedux
 
-PhoneCamRedux is a high-performance, multi-platform virtual webcam system. It allows using your Android or iOS phone as a high-fidelity virtual webcam on Windows (DirectShow virtual camera) or macOS (CMIO Camera Extension).
+Use your Android phone as a **wireless 1080p60 webcam** on Windows. Your phone shows up as a normal camera called **"PhoneCam Virtual Camera"** in Windows Camera, Discord, Zoom, Teams, OBS, and Google Meet.
 
-The system features an ultra-low latency 4K60 UDP production streaming path, stateful bandwidth adaptation, loss recovery via NACK, playout jitter buffering, a multiplexed USB cable wired fallback, and a legacy RTSP fallback.
+Video streams over Wi-Fi using the phone's hardware **HEVC (H.265)** encoder, so it uses only ~15 Mbit/s for 1080p60 — light enough for any normal Wi-Fi, no USB cable required. On Windows the camera is a real **Media Foundation Frame Server** virtual camera (works out-of-process in every app, not just OBS).
+
+## 🚀 Install & Use (Windows)
+
+**You need:** a Windows 10/11 (64-bit) PC and an Android phone (Android 7.0+), both on the **same Wi-Fi**.
+
+### Step 1 — Phone (once)
+1. Copy **`PhoneCam.apk`** to your phone and tap to install (allow "unknown sources" if asked).
+2. Open **PhoneCam** and grant the Camera permission.
+
+### Step 2 — PC (once)
+- Run **`PhoneCam-Setup.exe`** and click through it. It installs the virtual camera, registers it with Windows, and adds a firewall rule. No extra downloads, no VC++ redistributable — everything is bundled.
+
+### Step 3 — Every time
+1. On the phone: open PhoneCam and tap **START**.
+2. On the PC: launch **Start PhoneCam** from the Start Menu (or desktop shortcut). It finds your phone on Wi-Fi automatically.
+3. Open Windows Camera / Discord / Zoom and pick **"PhoneCam Virtual Camera"**.
+
+> Prefer 30 fps? Run the shortcut's script with `-Fps 30`. First open right after install may be black for a second while the Windows Frame Server warms up — just reopen the camera app.
+
+**Building the installer & APK yourself:** see [`installer/PhoneCam.iss`](installer/PhoneCam.iss) and run [`scripts/package-friend.ps1`](scripts/package-friend.ps1) (Inno Setup) / `gradlew assembleRelease`.
+
+> **macOS / iOS:** sender apps and a CMIO Camera Extension receiver exist in `desktop/macos` and `ios/`, but must be built and notarized on a Mac with an Apple Developer account (see [`docs/`](docs/)).
+
+### Connection Priority Hierarchy
+The system enforces a strict Connection Priority Hierarchy across all platforms:
+1. **Wi-Fi (Primary Production Path):** High-performance Stream4K RTP/UDP streaming on local wireless network.
+2. **USB Cable (Secondary Fallback Path):** Multiplexed TCP tunnel via ADB/usbmuxd when Wi-Fi discovery times out or when `--auto-usb` is explicitly requested.
+3. **RTSP (Legacy Compatibility Fallback):** Legacy RTSP-over-TCP streaming on port 8554 for older receivers/clients.
 
 ## Key Features
 
@@ -10,16 +38,16 @@ The system features an ultra-low latency 4K60 UDP production streaming path, sta
   - **Senders:** Android (Camera2, MediaCodec HEVC) and iOS (AVFoundation, VideoToolbox HEVC).
   - **Receivers:** Windows (DirectShow Softcam) and macOS (CoreMedia I/O Camera Extension).
 - **High-Performance 4K60 HEVC Protocol:**
-  - **RTP over UDP:** Low-overhead media transport on port `5004` (RFC 7798).
+  - **RTP over UDP (Primary):** Low-overhead media transport on port `5004` (RFC 7798).
   - **Stateful ABR (Adaptive Bitrate):** Dynamic bitrate and resolution adaptation (10% steps over 5-second observation window).
-  - **Loss Recovery (NACK):** Selective retransmission requests with a 256-packet ring buffer.
-  - **Jitter Buffer:** Playout smoothing with configurable delay (default `50 ms`).
-- **USB Cable Wired Fallback:**
-  - Length-prefixed TCP multiplexing on port `47822` (via ADB/usbmuxd) for lossless, zero-jitter streaming with `0 ms` jitter buffer target.
+  - **Loss Recovery (NACK):** Selective retransmission requests with a 4,096-packet ring buffer.
+  - **Jitter Buffer:** Playout smoothing with relative RTP PTS scheduling.
+- **USB Cable Wired Fallback (Secondary):**
+  - Length-prefixed TCP multiplexing on port `47822` (via ADB/usbmuxd) for lossless, zero-jitter fallback streaming.
 - **RTSP Legacy Fallback:**
   - Legacy RTSP-over-TCP fallback streaming on port `8554` for broad compatibility.
 - **Auto-Discovery & Pairing:**
-  - UDP beacons on port `47821` transmit stream parameters and a six-digit pairing code to secure the connection on local Wi-Fi.
+  - UDP beacons on port `47823` transmit stream parameters and a six-digit pairing code to secure the connection on local Wi-Fi.
 - **Robust Orientation Handling:**
   - Locked landscape streaming, output-rotation corrections, and support for foldable screen geometries.
 

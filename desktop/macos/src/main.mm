@@ -7,6 +7,7 @@
 #include "phonecam_client.h"
 #include "control_parser.h"
 #include "discovery.h"
+#include "phonecam_ipc.h"
 #include <vector>
 #include <iostream>
 #include <memory>
@@ -29,7 +30,34 @@ struct Options {
     double statsInterval = 1.0;
     bool autoDiscover = false;
     std::string pairCode = "";
+    bool oneLineStatus = false;
+    std::string statusFormat = "text";
+    std::string diagnosticDir = "";
+    bool dumpRtp = false;
+    bool dumpAccessUnits = false;
 };
+
+void printUsage(const char* progName) {
+    std::cout << "Usage: " << progName << " [options]\n"
+              << "Options:\n"
+              << "  --connect <host>         Sender IP address (default: 127.0.0.1)\n"
+              << "  --width <pixels>         Target video width (default: 3840)\n"
+              << "  --height <pixels>        Target video height (default: 2160)\n"
+              << "  --fps <rate>             Target frame rate (default: 60)\n"
+              << "  --tcp                    Use TCP transport instead of UDP\n"
+              << "  --headless               Run in headless mode (no GUI window)\n"
+              << "  --duration <seconds>     Run for specified duration in seconds\n"
+              << "  --stats-interval <sec>   Statistics reporting interval in seconds (default: 1.0)\n"
+              << "  --auto-discover          Discover sender via mDNS / UDP beacon\n"
+              << "  --pair-code <code>       Pairing code for discovery\n"
+              << "  --rtsp <url>             RTSP connection URL (e.g., tcp://192.168.1.50:554/live)\n"
+              << "  --one-line-status        Output status in single-line JSON format\n"
+              << "  --status-format <fmt>    Status format: 'text' or 'json'\n"
+              << "  --diagnostic-dir <dir>   Directory to write diagnostic dumps\n"
+              << "  --dump-rtp               Dump raw RTP stream to file\n"
+              << "  --dump-access-units      Dump Annex B HEVC stream to file\n"
+              << "  -h, --help               Show this help message\n" << std::flush;
+}
 
 static Options gOptions;
 
@@ -71,33 +99,37 @@ public:
     }
 
     void decodeFrame(const uint8_t* data, size_t len, uint32_t rtpTimestamp) {
-        // Parse Annex B into NAL units
+        // Parse Annex B stream into NAL units (supporting 3-byte 00 00 01 and 4-byte 00 00 00 01 start codes)
         size_t offset = 0;
         std::vector<std::pair<size_t, size_t>> nals; // (start_offset, length)
-        
-        while (offset + 4 <= len) {
-            if (data[offset] == 0 && data[offset+1] == 0 && data[offset+2] == 0 && data[offset+3] == 1) {
-                size_t start = offset + 4;
+
+        auto isStartCode3 = [&](size_t idx) {
+            return (idx + 3 <= len && data[idx] == 0 && data[idx+1] == 0 && data[idx+2] == 1);
+        };
+
+        auto isStartCode4 = [&](size_t idx) {
+            return (idx + 4 <= len && data[idx] == 0 && data[idx+1] == 0 && data[idx+2] == 0 && data[idx+3] == 1);
+        };
+
+        while (offset < len) {
+            size_t startCodeLen = 0;
+            if (isStartCode4(offset)) {
+                startCodeLen = 4;
+            } else if (isStartCode3(offset)) {
+                startCodeLen = 3;
+            }
+
+            if (startCodeLen > 0) {
+                size_t start = offset + startCodeLen;
                 size_t next = start;
-                bool foundNext = false;
-                while (next + 4 <= len) {
-                    if (data[next] == 0 && data[next+1] == 0 && data[next+2] == 0 && data[next+3] == 1) {
-                        foundNext = true;
+                while (next < len) {
+                    if (isStartCode4(next) || isStartCode3(next)) {
                         break;
                     }
                     next++;
                 }
-                if (!foundNext) {
-                    next = len;
-                }
                 if (next > start) {
-                    size_t nal_len = next - start;
-                    while (nal_len > 0 && data[start + nal_len - 1] == 0) {
-                        nal_len--;
-                    }
-                    if (nal_len > 0) {
-                        nals.push_back({start, nal_len});
-                    }
+                    nals.push_back({start, next - start});
                 }
                 offset = next;
             } else {
@@ -293,6 +325,36 @@ private:
     std::vector<uint8_t> pps_;
 };
 
+#if defined(__APPLE__) || defined(__linux__) || defined(__unix__)
+inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::PhoneCamIPCClient& ipcClient) {
+    if (!pb) return;
+    size_t width = CVPixelBufferGetWidth(pb);
+    size_t height = CVPixelBufferGetHeight(pb);
+    OSType pixelFormatType = CVPixelBufferGetPixelFormatType(pb);
+    uint32_t ipcFormat = (pixelFormatType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) ?
+        static_cast<uint32_t>(phonecam::PhoneCamIPCPixelFormat::NV12) :
+        static_cast<uint32_t>(phonecam::PhoneCamIPCPixelFormat::BGRA);
+
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    void* baseAddress = CVPixelBufferGetBaseAddress(pb);
+    size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pb);
+    size_t totalBytes = bytesPerRow * height;
+
+    uint64_t timestampNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+
+    ipcClient.sendFrame(static_cast<uint32_t>(width),
+                        static_cast<uint32_t>(height),
+                        ipcFormat,
+                        static_cast<const uint8_t*>(baseAddress),
+                        totalBytes,
+                        timestampNs,
+                        rtpTimestamp);
+
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+}
+#endif
+
 @interface PreviewView : NSView
 @end
 
@@ -319,6 +381,9 @@ private:
     PreviewView* previewView_;
     std::unique_ptr<phonecam::PhoneCamClient> client_;
     std::unique_ptr<VideoToolboxDecoder> decoder_;
+#if defined(__APPLE__) || defined(__linux__) || defined(__unix__)
+    phonecam::PhoneCamIPCClient ipcClient_;
+#endif
     std::thread statsThread_;
     std::atomic<bool> statsRunning_;
     int exitCode_;
@@ -350,12 +415,18 @@ private:
             self->client_->reportDecodedFrame(timestamp);
         }
         [previewView_ updateFrame:pb];
+#if defined(__APPLE__) || defined(__linux__) || defined(__unix__)
+        sendIpcFrame(pb, timestamp, self->ipcClient_);
+#endif
     });
     
     std::cout << "Starting client connecting to host: " << gOptions.host << "\n";
     phonecam::TransportMode mode = gOptions.tcp ? phonecam::TransportMode::TCP : phonecam::TransportMode::UDP;
     
     client_ = std::make_unique<phonecam::PhoneCamClient>(mode, gOptions.host);
+    if (!gOptions.diagnosticDir.empty() || gOptions.dumpRtp || gOptions.dumpAccessUnits) {
+        client_->setDiagnosticOptions(gOptions.diagnosticDir, gOptions.dumpRtp, gOptions.dumpAccessUnits);
+    }
     client_->setFrameCallback([self](const uint8_t* data, size_t len, uint32_t timestamp, bool) {
         self->decoder_->decodeFrame(data, len, timestamp);
     });
@@ -396,11 +467,21 @@ private:
             if (elapsedStats >= gOptions.statsInterval) {
                 auto stats = self->client_->getStats();
                 
-                std::cout << "[Stats] Net FPS: " << std::fixed << std::setprecision(1) << stats.networkFps
-                          << " | Loss: " << std::setprecision(2) << stats.lossPercent << "%"
-                          << " | NACK: " << stats.nackRecoveries
-                          << " | Decode FPS: " << std::setprecision(1) << stats.decodeFps
-                          << " | Frame Age: " << std::setprecision(1) << stats.avgFrameAgeMs << " ms\n" << std::flush;
+                if (gOptions.oneLineStatus || gOptions.statusFormat == "json") {
+                    std::cout << "{\"fps\":" << std::fixed << std::setprecision(1) << stats.decodeFps
+                              << ",\"mbps\":" << std::fixed << std::setprecision(1) << (stats.networkBytes * 8.0 / (elapsedStats > 0.0 ? elapsedStats : 1.0) / 1000000.0)
+                              << ",\"p50_ms\":" << std::fixed << std::setprecision(1) << stats.p50LatencyMs
+                              << ",\"p95_ms\":" << std::fixed << std::setprecision(1) << stats.p95LatencyMs
+                              << ",\"loss_pct\":" << std::fixed << std::setprecision(1) << stats.lossPercent
+                              << ",\"state\":\"streaming\""
+                              << ",\"transport\":\"" << (gOptions.tcp ? "TCP" : "UDP") << "\"}\n" << std::flush;
+                } else {
+                    std::cout << "[Stats] Net FPS: " << std::fixed << std::setprecision(1) << stats.networkFps
+                              << " | Loss: " << std::setprecision(2) << stats.lossPercent << "%"
+                              << " | NACK: " << stats.nackRecoveries
+                              << " | Decode FPS: " << std::setprecision(1) << stats.decodeFps
+                              << " | Frame Age: " << std::setprecision(1) << stats.avgFrameAgeMs << " ms\n" << std::flush;
+                }
                 
                 totalFramesDecoded += (uint64_t)(stats.decodeFps * elapsedStats);
                 totalFramesReceived += (uint64_t)(stats.networkFps * elapsedStats);
@@ -480,9 +561,22 @@ int runHeadless() {
     std::cout << "Starting headless client connecting to host: " << gOptions.host << "\n";
     phonecam::TransportMode mode = gOptions.tcp ? phonecam::TransportMode::TCP : phonecam::TransportMode::UDP;
     
+#if defined(__APPLE__) || defined(__linux__) || defined(__unix__)
+    auto ipcClient = std::make_shared<phonecam::PhoneCamIPCClient>();
+#endif
     auto client = std::make_unique<phonecam::PhoneCamClient>(mode, gOptions.host);
-    auto decoder = std::make_unique<VideoToolboxDecoder>([&client](CVPixelBufferRef pb, uint32_t timestamp) {
+    if (!gOptions.diagnosticDir.empty() || gOptions.dumpRtp || gOptions.dumpAccessUnits) {
+        client->setDiagnosticOptions(gOptions.diagnosticDir, gOptions.dumpRtp, gOptions.dumpAccessUnits);
+    }
+    auto decoder = std::make_unique<VideoToolboxDecoder>([&client
+#if defined(__APPLE__) || defined(__linux__) || defined(__unix__)
+        , ipcClient
+#endif
+    ](CVPixelBufferRef pb, uint32_t timestamp) {
         client->reportDecodedFrame(timestamp);
+#if defined(__APPLE__) || defined(__linux__) || defined(__unix__)
+        sendIpcFrame(pb, timestamp, *ipcClient);
+#endif
     });
     
     client->setFrameCallback([&decoder](const uint8_t* data, size_t len, uint32_t timestamp, bool) {
@@ -518,11 +612,21 @@ int runHeadless() {
         if (elapsedStats >= gOptions.statsInterval) {
             auto stats = client->getStats();
             
-            std::cout << "[Stats] Net FPS: " << std::fixed << std::setprecision(1) << stats.networkFps
-                      << " | Loss: " << std::setprecision(2) << stats.lossPercent << "%"
-                      << " | NACK: " << stats.nackRecoveries
-                      << " | Decode FPS: " << std::setprecision(1) << stats.decodeFps
-                      << " | Frame Age: " << std::setprecision(1) << stats.avgFrameAgeMs << " ms\n" << std::flush;
+                if (gOptions.oneLineStatus || gOptions.statusFormat == "json") {
+                    std::cout << "{\"fps\":" << std::fixed << std::setprecision(1) << stats.decodeFps
+                              << ",\"mbps\":" << std::fixed << std::setprecision(1) << (stats.networkBytes * 8.0 / (elapsedStats > 0.0 ? elapsedStats : 1.0) / 1000000.0)
+                              << ",\"p50_ms\":" << std::fixed << std::setprecision(1) << stats.p50LatencyMs
+                              << ",\"p95_ms\":" << std::fixed << std::setprecision(1) << stats.p95LatencyMs
+                              << ",\"loss_pct\":" << std::fixed << std::setprecision(1) << stats.lossPercent
+                              << ",\"state\":\"streaming\""
+                              << ",\"transport\":\"" << (gOptions.tcp ? "TCP" : "UDP") << "\"}\n" << std::flush;
+                } else {
+                    std::cout << "[Stats] Net FPS: " << std::fixed << std::setprecision(1) << stats.networkFps
+                              << " | Loss: " << std::setprecision(2) << stats.lossPercent << "%"
+                              << " | NACK: " << stats.nackRecoveries
+                              << " | Decode FPS: " << std::setprecision(1) << stats.decodeFps
+                              << " | Frame Age: " << std::setprecision(1) << stats.avgFrameAgeMs << " ms\n" << std::flush;
+                }
             
             totalFramesDecoded += (uint64_t)(stats.decodeFps * elapsedStats);
             totalFramesReceived += (uint64_t)(stats.networkFps * elapsedStats);
@@ -606,6 +710,23 @@ int main(int argc, char** argv) {
         } else if (arg == "--rtsp" && i + 1 < argc) {
             std::string url = argv[++i];
             parseRtspUrl(url, gOptions.host, gOptions.tcp);
+        } else if (arg == "--one-line-status") {
+            gOptions.oneLineStatus = true;
+            gOptions.statusFormat = "json";
+        } else if (arg == "--status-format" && i + 1 < argc) {
+            gOptions.statusFormat = argv[++i];
+            if (gOptions.statusFormat == "json") {
+                gOptions.oneLineStatus = true;
+            }
+        } else if (arg == "--diagnostic-dir" && i + 1 < argc) {
+            gOptions.diagnosticDir = argv[++i];
+        } else if (arg == "--dump-rtp") {
+            gOptions.dumpRtp = true;
+        } else if (arg == "--dump-access-units") {
+            gOptions.dumpAccessUnits = true;
+        } else if (arg == "--help" || arg == "-h") {
+            printUsage(argv[0]);
+            return 0;
         }
     }
     

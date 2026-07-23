@@ -13,11 +13,15 @@ import java.util.concurrent.atomic.AtomicLong
  * Access units arrive on the encoder drain thread via [onAccessUnit] and are
  * handed to a sender thread through a bounded queue. When the queue is full
  * the oldest access unit is dropped (counted) — the encoder never blocks.
+ *
+ * Includes leaky/token-bucket packet pacing to prevent micro-burst drops over UDP,
+ * configurable MTU (default 1,200 bytes), and RTT/clock offset latency tracking.
  */
 class UdpStreamSender(
     private val targetIp: String,
     private val targetPort: Int,
-    private val packetizer: RtpHevcPacketizer = RtpHevcPacketizer(),
+    mtu: Int = DEFAULT_MTU,
+    private val packetizer: RtpHevcPacketizer = RtpHevcPacketizer(mtu = mtu),
     private val onStats: ((Stats) -> Unit)? = null
 ) {
     data class Stats(
@@ -26,7 +30,9 @@ class UdpStreamSender(
         val bytesSent: Long,
         val droppedFrames: Long,
         val fps: Int,
-        val mbps: Double
+        val mbps: Double,
+        val rttMs: Double = 0.0,
+        val clockOffsetMs: Double = 0.0
     )
 
     private data class QueuedAccessUnit(val annexB: ByteArray, val ptsUs: Long)
@@ -39,6 +45,24 @@ class UdpStreamSender(
     @Volatile private var running = false
     private var socket: DatagramSocket? = null
     private var senderThread: Thread? = null
+
+    @Volatile var pacingBitrateBps: Long = 35_000_000L
+    @Volatile var pacingEnabled: Boolean = true
+    @Volatile var rttMs: Double = 0.0
+        private set
+    @Volatile var clockOffsetMs: Double = 0.0
+        private set
+
+    fun setBitrate(bitrateBps: Int) {
+        if (bitrateBps > 0) {
+            pacingBitrateBps = bitrateBps.toLong()
+        }
+    }
+
+    fun updateRttAndClockOffset(rtt: Double, offset: Double) {
+        rttMs = maxOf(0.0, rtt)
+        clockOffsetMs = offset
+    }
 
     @Synchronized
     fun start() {
@@ -56,10 +80,9 @@ class UdpStreamSender(
     }
 
     /** Called on the encoder thread. Never blocks: drops the oldest AU when full. */
+    @Suppress("UNUSED_PARAMETER")
     fun onAccessUnit(annexB: ByteArray, ptsUs: Long, isKeyFrame: Boolean) {
         if (!running) return
-        // Key frames are preceded by parameter sets; keep them as-is, the
-        // packetizer drops AUD and passes VPS/SPS/PPS through.
         if (!queue.offer(QueuedAccessUnit(annexB, ptsUs))) {
             queue.poll()
             droppedFrames.incrementAndGet()
@@ -106,7 +129,9 @@ class UdpStreamSender(
             return
         }
         val datagramSocket = try {
-            DatagramSocket()
+            DatagramSocket().apply {
+                sendBufferSize = 4 * 1024 * 1024
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Socket create failed", e)
             running = false
@@ -117,6 +142,9 @@ class UdpStreamSender(
         var windowStartMs = System.currentTimeMillis()
         var windowFrames = 0L
         var windowBytes = 0L
+
+        var tokens = MAX_BURST_BYTES.toDouble()
+        var lastTokenRefillNs = System.nanoTime()
 
         while (running) {
             val unit = try {
@@ -132,6 +160,36 @@ class UdpStreamSender(
                 continue
             }
             for (packet in packets) {
+                if (pacingEnabled) {
+                    val nowNs = System.nanoTime()
+                    val elapsedSec = maxOf(0L, nowNs - lastTokenRefillNs) / 1_000_000_000.0
+                    lastTokenRefillNs = nowNs
+
+                    // Refill tokens: paced at 1.25x target bitrate for burst tolerance
+                    val bytesPerSec = maxOf(1_000_000.0, pacingBitrateBps * 1.25 / 8.0)
+                    tokens = minOf(MAX_BURST_BYTES.toDouble(), tokens + elapsedSec * bytesPerSec)
+
+                    val neededBytes = packet.size.toDouble()
+                    if (tokens < neededBytes) {
+                        val deficitBytes = neededBytes - tokens
+                        val waitSec = deficitBytes / bytesPerSec
+                        val waitNs = (waitSec * 1_000_000_000L).toLong()
+                        if (waitNs > 0) {
+                            val sleepMs = waitNs / 1_000_000L
+                            val sleepNanos = (waitNs % 1_000_000L).toInt()
+                            try {
+                                Thread.sleep(sleepMs, sleepNanos)
+                            } catch (e: InterruptedException) {
+                                break
+                            }
+                        }
+                        lastTokenRefillNs = System.nanoTime()
+                        tokens = 0.0
+                    } else {
+                        tokens -= neededBytes
+                    }
+                }
+
                 try {
                     datagramSocket.send(DatagramPacket(packet, packet.size, address, targetPort))
                     packetsSent.incrementAndGet()
@@ -155,7 +213,9 @@ class UdpStreamSender(
                     bytesSent = bytesSent.get(),
                     droppedFrames = droppedFrames.get(),
                     fps = (windowFrames * 1_000 / elapsedMs).toInt(),
-                    mbps = windowBytes * 8.0 * 1_000 / (elapsedMs * 1_000_000.0)
+                    mbps = windowBytes * 8.0 * 1_000 / (elapsedMs * 1_000_000.0),
+                    rttMs = rttMs,
+                    clockOffsetMs = clockOffsetMs
                 )
                 windowStartMs = nowMs
                 windowFrames = 0
@@ -172,5 +232,7 @@ class UdpStreamSender(
     companion object {
         private const val TAG = "UdpStreamSender"
         private const val QUEUE_CAPACITY_AUS = 8
+        private const val DEFAULT_MTU = 1200
+        private const val MAX_BURST_BYTES = 64_000
     }
 }

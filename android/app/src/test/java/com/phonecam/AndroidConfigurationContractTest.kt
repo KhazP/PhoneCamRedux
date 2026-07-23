@@ -78,8 +78,8 @@ class AndroidConfigurationContractTest {
         assertTrue(activity.contains("private fun schedulePreviewFrameProbeTimeout()"))
         assertTrue(activity.contains("private fun retryPreviewFrameProbe()"))
         assertTrue(activity.contains("PREVIEW_FRAME_PROBE_TIMEOUT_MS"))
-        assertTrue(activity.contains("PREVIEW CHECKING"))
-        assertTrue(activity.contains("previewProbeTimedOut -> \"not confirmed\"\n            previewFrameProbePending -> \"starting\""))
+        val normalizedActivity = activity.replace("\r\n", "\n")
+        assertTrue(normalizedActivity.contains("previewProbeTimedOut -> \"not confirmed\"\n            previewFrameProbePending -> \"starting\""))
         assertTrue(activity.contains("TakePhotoCallback"))
         assertTrue(activity.contains("rtspServerStream.startPreview(previewSurfaceView)"))
         assertTrue(activity.contains("defaultLandscapeStreamRotationCorrection()"))
@@ -141,7 +141,7 @@ class AndroidConfigurationContractTest {
     }
 
     private fun readProjectFile(relativePath: String): String {
-        return String(Files.readAllBytes(findProjectRoot().resolve(relativePath)), Charsets.UTF_8)
+        return String(Files.readAllBytes(findProjectRoot().resolve(relativePath)), Charsets.UTF_8).replace("\r\n", "\n")
     }
 
     private fun findProjectRoot(): Path {

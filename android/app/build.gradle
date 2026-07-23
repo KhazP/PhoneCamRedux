@@ -3,9 +3,30 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// Load the release signing config from android/keystore.properties if present.
+// The file (and the .jks) are gitignored; without them the build falls back to
+// debug signing so the repo still builds on machines that lack the key.
+def keystorePropsFile = rootProject.file('keystore.properties')
+def hasReleaseKeystore = keystorePropsFile.exists()
+def keystoreProps = new Properties()
+if (hasReleaseKeystore) {
+    keystoreProps.load(new FileInputStream(keystorePropsFile))
+}
+
 android {
     namespace 'com.phonecam'
     compileSdk 34
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            release {
+                storeFile rootProject.file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
 
     testOptions {
         unitTests.returnDefaultValues = true
@@ -36,7 +57,7 @@ android {
         release {
             minifyEnabled = false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.debug
+            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
             
             // Enable 16 KB page alignment
             ndk {

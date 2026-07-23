@@ -5,18 +5,39 @@ namespace phonecam {
 
 PlayoutBuffer::PlayoutBuffer(int targetDelayMs) : targetDelayMs_(targetDelayMs) {}
 
-void PlayoutBuffer::push(std::vector<uint8_t> data, uint32_t rtpTimestamp, bool complete) {
+void PlayoutBuffer::push(std::vector<uint8_t> data, uint32_t rtpTimestamp, bool complete, uint32_t captureTimestampUs) {
     std::lock_guard<std::mutex> lock(mutex_);
     PlayoutFrame frame;
     frame.data = std::move(data);
     frame.rtpTimestamp = rtpTimestamp;
     frame.complete = complete;
+    frame.captureTimestampUs = captureTimestampUs;
     frame.arrivalTime = std::chrono::steady_clock::now();
-    frame.playoutTime = frame.arrivalTime + std::chrono::milliseconds(targetDelayMs_);
-    
+
+    if (!hasBase_) {
+        hasBase_ = true;
+        baseRtpTimestamp_ = rtpTimestamp;
+        basePlayoutTime_ = frame.arrivalTime + std::chrono::milliseconds(targetDelayMs_);
+        frame.playoutTime = basePlayoutTime_;
+    } else {
+        int32_t diffPts = static_cast<int32_t>(rtpTimestamp - baseRtpTimestamp_);
+        double offsetMs = diffPts / 90.0;
+        if (offsetMs < -5000.0 || offsetMs > 10000.0) {
+            baseRtpTimestamp_ = rtpTimestamp;
+            basePlayoutTime_ = frame.arrivalTime + std::chrono::milliseconds(targetDelayMs_);
+            frame.playoutTime = basePlayoutTime_;
+        } else {
+            frame.playoutTime = basePlayoutTime_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(offsetMs));
+        }
+    }
+
+    if (queue_.size() > 30) {
+        queue_.erase(queue_.begin());
+    }
+
     auto it = std::upper_bound(queue_.begin(), queue_.end(), rtpTimestamp,
         [](uint32_t ts, const PlayoutFrame& f) {
-            return ts < f.rtpTimestamp;
+            return static_cast<int32_t>(ts - f.rtpTimestamp) < 0;
         });
     queue_.insert(it, std::move(frame));
     cond_.notify_one();
@@ -56,11 +77,13 @@ bool PlayoutBuffer::pop(PlayoutFrame& frame, std::chrono::milliseconds timeout) 
 void PlayoutBuffer::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     queue_.clear();
+    hasBase_ = false;
 }
 
 void PlayoutBuffer::setTargetDelay(int delayMs) {
     std::lock_guard<std::mutex> lock(mutex_);
     targetDelayMs_ = delayMs;
+    hasBase_ = false;
 }
 
 } // namespace phonecam

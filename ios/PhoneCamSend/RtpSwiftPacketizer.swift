@@ -4,10 +4,12 @@ public class RtpSwiftPacketizer {
     public static let defaultMtu = 1400
     public static let defaultSsrc: UInt32 = 0x50434B36
     public static let payloadType: UInt8 = 96
-    public static let rtpHeaderSize = 12
+    public static let rtpHeaderSize = 20
     public static let hevcNalHeaderSize = 2
     public static let nalTypeAud = 35
     public static let nalTypeFu = 49
+    public static let h264NalTypeFuA = 28
+    public static let h264NalTypeAud = 9
     private static let fuHeaderTotal = 3
     private static let fuStartBit: UInt8 = 0x80
     private static let fuEndBit: UInt8 = 0x40
@@ -16,56 +18,113 @@ public class RtpSwiftPacketizer {
     public private(set) var sequenceNumber: UInt16
     public let mtu: Int
     public let ssrc: UInt32
-    private var history = [Data?](repeating: nil, count: 256)
+    public private(set) var codec: VideoCodec
+    private var history = [Data?](repeating: nil, count: 4096)
 
-    public init(mtu: Int = defaultMtu, ssrc: UInt32 = defaultSsrc, initialSequenceNumber: UInt16 = 0x1F00) {
+    public init(
+        mtu: Int = defaultMtu,
+        ssrc: UInt32 = defaultSsrc,
+        initialSequenceNumber: UInt16 = 0x1F00,
+        codec: VideoCodec = .hevc
+    ) {
         self.mtu = mtu
         self.ssrc = ssrc
         self.sequenceNumber = initialSequenceNumber
+        self.codec = codec
     }
 
     public func getPacket(seq: Int) -> Data? {
-        guard let packet = history[seq % 256] else { return nil }
+        guard let packet = history[seq % 4096] else { return nil }
         let packetSeq = (Int(packet[2]) << 8) | Int(packet[3])
         return packetSeq == seq ? packet : nil
     }
 
     public func packetize(accessUnit: Data, ptsUs: Int64) -> [Data] {
         let timestamp = UInt32((ptsUs * Self.rtpClockHz / 1_000_000) & 0xFFFFFFFF)
-        let nals = Self.splitAnnexB(data: accessUnit).filter { nal in
-            nal.count >= Self.hevcNalHeaderSize && Self.nalType(nal: nal) != Self.nalTypeAud
-        }
-        if nals.isEmpty { return [] }
 
-        var packets = [Data]()
-        for nal in nals {
-            if Self.rtpHeaderSize + nal.count <= mtu {
-                packets.append(buildSingleNalPacket(nal: nal, timestamp: timestamp))
-            } else {
-                packets.append(contentsOf: buildFuPackets(nal: nal, timestamp: timestamp))
+        switch codec {
+        case .mjpeg:
+            if accessUnit.isEmpty { return [] }
+            let maxChunk = mtu - Self.rtpHeaderSize
+            var packets = [Data]()
+            var offset = 0
+            let total = accessUnit.count
+            while offset < total {
+                let chunkSize = min(maxChunk, total - offset)
+                var packet = Data(repeating: 0, count: Self.rtpHeaderSize + chunkSize)
+                writeRtpHeader(packet: &packet, timestamp: timestamp, ptsUs: ptsUs)
+                packet.replaceSubrange(Self.rtpHeaderSize..<packet.count, with: accessUnit.subdata(in: offset..<(offset + chunkSize)))
+                packets.append(packet)
+                offset += chunkSize
             }
-        }
+            if !packets.isEmpty {
+                var last = packets[packets.count - 1]
+                last[1] |= 0x80 // Set Marker (M) bit
+                packets[packets.count - 1] = last
+                let lastSeq = (sequenceNumber &- 1) & 0xFFFF
+                history[Int(lastSeq) % 4096] = last
+            }
+            return packets
 
-        if !packets.isEmpty {
-            var last = packets[packets.count - 1]
-            last[1] |= 0x80 // Set Marker (M) bit to 1
-            packets[packets.count - 1] = last
-            
-            let lastSeq = (sequenceNumber &- 1) & 0xFFFF
-            history[Int(lastSeq) % 256] = last
-        }
+        case .h264:
+            let nals = Self.splitAnnexB(data: accessUnit).filter { nal in
+                !nal.isEmpty && (Int(nal[0] & 0x1F) != Self.h264NalTypeAud)
+            }
+            if nals.isEmpty { return [] }
 
-        return packets
+            var packets = [Data]()
+            for nal in nals {
+                if Self.rtpHeaderSize + nal.count <= mtu {
+                    packets.append(buildSingleNalPacket(nal: nal, timestamp: timestamp, ptsUs: ptsUs))
+                } else {
+                    packets.append(contentsOf: buildH264FuAPackets(nal: nal, timestamp: timestamp, ptsUs: ptsUs))
+                }
+            }
+
+            if !packets.isEmpty {
+                var last = packets[packets.count - 1]
+                last[1] |= 0x80 // Set Marker (M) bit
+                packets[packets.count - 1] = last
+                let lastSeq = (sequenceNumber &- 1) & 0xFFFF
+                history[Int(lastSeq) % 4096] = last
+            }
+            return packets
+
+        case .hevc:
+            let nals = Self.splitAnnexB(data: accessUnit).filter { nal in
+                nal.count >= Self.hevcNalHeaderSize && Self.nalType(nal: nal) != Self.nalTypeAud
+            }
+            if nals.isEmpty { return [] }
+
+            var packets = [Data]()
+            for nal in nals {
+                if Self.rtpHeaderSize + nal.count <= mtu {
+                    packets.append(buildSingleNalPacket(nal: nal, timestamp: timestamp, ptsUs: ptsUs))
+                } else {
+                    packets.append(contentsOf: buildFuPackets(nal: nal, timestamp: timestamp, ptsUs: ptsUs))
+                }
+            }
+
+            if !packets.isEmpty {
+                var last = packets[packets.count - 1]
+                last[1] |= 0x80 // Set Marker (M) bit to 1
+                packets[packets.count - 1] = last
+                let lastSeq = (sequenceNumber &- 1) & 0xFFFF
+                history[Int(lastSeq) % 4096] = last
+            }
+
+            return packets
+        }
     }
 
-    private func buildSingleNalPacket(nal: Data, timestamp: UInt32) -> Data {
+    private func buildSingleNalPacket(nal: Data, timestamp: UInt32, ptsUs: Int64) -> Data {
         var packet = Data(repeating: 0, count: Self.rtpHeaderSize + nal.count)
-        writeRtpHeader(packet: &packet, timestamp: timestamp)
+        writeRtpHeader(packet: &packet, timestamp: timestamp, ptsUs: ptsUs)
         packet.replaceSubrange(Self.rtpHeaderSize..<packet.count, with: nal)
         return packet
     }
 
-    private func buildFuPackets(nal: Data, timestamp: UInt32) -> [Data] {
+    private func buildFuPackets(nal: Data, timestamp: UInt32, ptsUs: Int64) -> [Data] {
         let type = UInt8(Self.nalType(nal: nal))
         let fuIndicator0 = (nal[0] & 0x81) | (UInt8(Self.nalTypeFu) << 1)
         let fuIndicator1 = nal[1]
@@ -77,7 +136,7 @@ public class RtpSwiftPacketizer {
         while sent < payloadSize {
             let chunkSize = min(maxChunk, payloadSize - sent)
             var packet = Data(repeating: 0, count: Self.rtpHeaderSize + Self.fuHeaderTotal + chunkSize)
-            writeRtpHeader(packet: &packet, timestamp: timestamp)
+            writeRtpHeader(packet: &packet, timestamp: timestamp, ptsUs: ptsUs)
             packet[Self.rtpHeaderSize] = fuIndicator0
             packet[Self.rtpHeaderSize + 1] = fuIndicator1
             var fuHeader = type
@@ -96,24 +155,63 @@ public class RtpSwiftPacketizer {
         return packets
     }
 
-    private func writeRtpHeader(packet: inout Data, timestamp: UInt32) {
-        packet[0] = 0x80 // V=2, P=0, X=0, CC=0
+    private func buildH264FuAPackets(nal: Data, timestamp: UInt32, ptsUs: Int64) -> [Data] {
+        let type = nal[0] & 0x1F
+        let fuIndicator = (nal[0] & 0xE0) | UInt8(Self.h264NalTypeFuA)
+        let maxChunk = mtu - Self.rtpHeaderSize - 2
+        let payloadSize = nal.count - 1
+        var packets = [Data]()
+        var offset = 1
+        var sent = 0
+        while sent < payloadSize {
+            let chunkSize = min(maxChunk, payloadSize - sent)
+            var packet = Data(repeating: 0, count: Self.rtpHeaderSize + 2 + chunkSize)
+            writeRtpHeader(packet: &packet, timestamp: timestamp, ptsUs: ptsUs)
+            packet[Self.rtpHeaderSize] = fuIndicator
+            var fuHeader = type
+            if sent == 0 {
+                fuHeader |= 0x80
+            }
+            if sent + chunkSize == payloadSize {
+                fuHeader |= 0x40
+            }
+            packet[Self.rtpHeaderSize + 1] = fuHeader
+            packet.replaceSubrange((Self.rtpHeaderSize + 2)..<packet.count, with: nal.subdata(in: offset..<(offset + chunkSize)))
+            packets.append(packet)
+            offset += chunkSize
+            sent += chunkSize
+        }
+        return packets
+    }
+
+    private func writeRtpHeader(packet: inout Data, timestamp: UInt32, ptsUs: Int64) {
+        packet[0] = 0x90 // V=2, P=0, X=1 (header extension present), CC=0
         packet[1] = Self.payloadType // M=0 (modified later for last packet)
         packet[2] = UInt8((sequenceNumber >> 8) & 0xFF)
         packet[3] = UInt8(sequenceNumber & 0xFF)
-        
-        history[Int(sequenceNumber) % 256] = packet
+
+        history[Int(sequenceNumber) % 4096] = packet
         sequenceNumber = sequenceNumber &+ 1
-        
+
         packet[4] = UInt8((timestamp >> 24) & 0xFF)
         packet[5] = UInt8((timestamp >> 16) & 0xFF)
         packet[6] = UInt8((timestamp >> 8) & 0xFF)
         packet[7] = UInt8(timestamp & 0xFF)
-        
+
         packet[8] = UInt8((ssrc >> 24) & 0xFF)
         packet[9] = UInt8((ssrc >> 16) & 0xFF)
         packet[10] = UInt8((ssrc >> 8) & 0xFF)
         packet[11] = UInt8(ssrc & 0xFF)
+
+        // Header Extension (RFC 5285 / 32-bit low-order microseconds)
+        packet[12] = 0xBE
+        packet[13] = 0xDE
+        packet[14] = 0x00
+        packet[15] = 0x01
+        packet[16] = UInt8((ptsUs >> 24) & 0xFF)
+        packet[17] = UInt8((ptsUs >> 16) & 0xFF)
+        packet[18] = UInt8((ptsUs >> 8) & 0xFF)
+        packet[19] = UInt8(ptsUs & 0xFF)
     }
 
     public static func nalType(nal: Data) -> Int {

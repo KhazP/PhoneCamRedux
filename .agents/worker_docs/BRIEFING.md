@@ -1,56 +1,47 @@
-# BRIEFING — 2026-07-19T18:31:23Z
+# BRIEFING — 2026-07-21T19:01:07Z
 
 ## Mission
-Update and create high-quality, technically accurate documentation for PhoneCamRedux, reflecting the 4K60 UDP production rebuild, RTSP legacy fallback, USB cable wired fallback, and verification procedures.
+Update `docs/verification-4k60.md` to document all verified Round 1 measurements, protocol spec changes, ABR bitrate ladder, NACK ring buffer expansion, Windows D3D11 fixes, p50/p95 latency tracking, and exact test execution commands.
 
 ## 🔒 My Identity
 - Archetype: Technical Writer / Documentation Specialist
 - Roles: implementer, qa, specialist
-- Working directory: /Users/alpyalay/Documents/GitHub/PhoneCamRedux/.agents/worker_docs
-- Original parent: 693049ca-6b07-4235-be69-ebca209612ea
-- Milestone: Documentation Rebuild
+- Working directory: C:\Users\alpya\Documents\GitHub\PhoneCamRedux\.agents\worker_docs
+- Original parent: 140e8365-9979-4335-b492-a2a7614f2a39
+- Milestone: Round 1 4K60 Continuous Improvement Documentation
 
 ## 🔒 Key Constraints
-- CODE_ONLY network mode: No external network access, no curl/wget to external URLs.
+- CODE_ONLY network mode: No external network access.
 - Integrity Mandate: Do not cheat, do not fabricate verification logs, no dummy implementations.
-- Write updates to project files: `docs/verification-4k60.md`, `docs/requirements.md`, `docs/architecture.md`, `README.md`.
-- Working directory constraint: Only write agent metadata in `/Users/alpyalay/Documents/GitHub/PhoneCamRedux/.agents/worker_docs/`. Project documentation files must be written/updated at their actual locations in the workspace.
+- Write updates to project files: `docs/verification-4k60.md`.
+- Working directory constraint: Only write agent metadata in `C:\Users\alpya\Documents\GitHub\PhoneCamRedux\.agents\worker_docs\`.
 
 ## Current Parent
-- Conversation ID: 693049ca-6b07-4235-be69-ebca209612ea
-- Updated: 2026-07-19T21:41:00+03:00
+- Conversation ID: 140e8365-9979-4335-b492-a2a7614f2a39
+- Updated: 2026-07-21T19:01:07+03:00
 
 ## Task Summary
 - **What to build**:
-  - Create `docs/verification-4k60.md` with test results, synthetic soak test steps, and actual hardware verification instructions.
-  - Update `docs/requirements.md` with 4K60 UDP production path, RTSP legacy fallback, and USB cable wired fallback.
-  - Update `docs/architecture.md` with UDP control/media path, TCP cableFallback multiplexing, ABR stateful adjustments (5s window, 10% steps), playout Jitter Buffer (50ms), and macOS CMIO camera extension layout + macOS build/code-signing instructions.
-  - Update `README.md` with multi-platform capabilities, UDP/TCP 4K60 protocol features, and standard build commands for all platforms.
-- **Success criteria**: All documentation files exist/are updated with correct details, correct formatting, matching project reality, and no placeholder content.
-- **Interface contracts**: Defined in USER_REQUEST.
-- **Code layout**: Source and tests are in standard locations; agent metadata is only in `.agents/worker_docs/`.
-
-## Key Decisions Made
-- Use exact code commands and configurations from USER_REQUEST.
-- Perform a scan of existing documentation/source files to understand their structure before editing/writing.
-
-## Artifact Index
-- `/Users/alpyalay/Documents/GitHub/PhoneCamRedux/.agents/worker_docs/handoff.md` — Handoff report detailing observations, logic, conclusions, and verification.
-- `/Users/alpyalay/Documents/GitHub/PhoneCamRedux/.agents/worker_docs/progress.md` — Heartbeat/liveness tracking file.
+  - Read handoffs from `worker_protocol`, `worker_desktop`, `worker_senders`, `challenger_r1`, and `auditor_r1`.
+  - Update `docs/verification-4k60.md` with:
+    - D3D11 NV12 plane copy fix and TexturePool race fix in `desktop/windows/src/main.cpp`.
+    - NACK ring buffer expansion from 256 to 4,096 packets in `android/` and `ios/`.
+    - 4-tier ABR bitrate ladder (4K60 @ 35M, 4K30 @ 20M, 1080p60 @ 12M, 1080p30 @ 6M) step-down and step-up rules.
+    - 32-byte binary wire feedback format and IEEE 802.3 CRC32 verification (vector `feedback_binary_spec.hex` CRC 0xFB79753C).
+    - p50/p95 capture-to-render latency percentile tracking implementation.
+    - Exact execution commands for tests (`ctest`, `./gradlew test`, `xcodebuild test`) and environment details.
+- **Success criteria**: Comprehensive, accurate documentation of Round 1 findings and specifications in `docs/verification-4k60.md`, self-contained handoff.md in `.agents/worker_docs/`, and notification sent to parent agent.
 
 ## Change Tracker
 - **Files modified**:
-  - `docs/verification-4k60.md`: Created new verification report for 4K60.
-  - `docs/requirements.md`: Updated to reflect 4K60 UDP, RTSP fallback, and USB fallback.
-  - `docs/architecture.md`: Updated to include UDP/TCP protocols, ABR logic, playout jitter buffer, and macOS CMIO layout.
-  - `README.md`: Updated to show multi-platform capabilities, protocol features, and build commands.
-- **Build status**: PASS (Documentation updates completed successfully, git status clean)
+  - `docs/verification-4k60.md`: Pending update for Round 1.
+- **Build status**: Pending verification.
 - **Pending issues**: None.
 
 ## Quality Status
-- **Build/test result**: PASS
-- **Lint status**: 0 violations (Markdown formatting verified)
-- **Tests added/modified**: None (Documentation only)
+- **Build/test result**: TBD
+- **Lint status**: 0 violations
+- **Tests added/modified**: None (Documentation update)
 
 ## Loaded Skills
 - None.

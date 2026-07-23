@@ -98,7 +98,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:buttonTint="#FFFFFFFF"
-                android:text="Efficient"
+                android:text="540p"
                 android:textColor="#FFFFFFFF" />
 
             <RadioButton
@@ -107,7 +107,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:buttonTint="#FFFFFFFF"
-                android:text="Balanced"
+                android:text="720p"
                 android:textColor="#FFFFFFFF" />
 
             <RadioButton
@@ -116,7 +116,16 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:buttonTint="#FFFFFFFF"
-                android:text="Motion"
+                android:text="720p60"
+                android:textColor="#FFFFFFFF" />
+
+            <RadioButton
+                android:id="@+id/profileFhd60"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:buttonTint="#FFFFFFFF"
+                android:text="1080p60"
                 android:textColor="#FFFFFFFF" />
         </RadioGroup>
 

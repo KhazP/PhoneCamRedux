@@ -42,6 +42,7 @@ import com.pedro.encoder.input.video.CameraHelper
 import com.pedro.library.util.BitrateAdapter
 import com.pedro.library.view.TakePhotoCallback
 import com.pedro.rtspserver.RtspServerStream
+import android.provider.Settings
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -55,6 +56,10 @@ import java.util.Locale
 class RtspMainActivity : AppCompatActivity(), ConnectChecker {
     private lateinit var prefs: SharedPreferences
     private lateinit var rtspServerStream: RtspServerStream
+    private lateinit var usbMonitor: UsbConnectionMonitor
+    private lateinit var beaconBroadcaster: PhoneCamBeaconBroadcaster
+    private var isUsbConnected = false
+    private var isAdbActive = false
 
     private lateinit var connectionPage: View
     private lateinit var previewPage: View
@@ -183,12 +188,33 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
 
         blackoutOverlay.setOnClickListener { cancelBlackout() }
 
+        usbMonitor = UsbConnectionMonitor(this) { connected, adb ->
+            isUsbConnected = connected
+            isAdbActive = adb
+            uiHandler.post { updateStreamStatusText() }
+        }
+        usbMonitor.start()
+
+        val deviceId = try {
+            Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "android-phonecam"
+        } catch (_: Exception) { "android-phonecam" }
+
+        beaconBroadcaster = PhoneCamBeaconBroadcaster(
+            deviceId = deviceId,
+            getPairingCode = { pairingCode },
+            getStreamProfile = { currentProfile },
+            getIsStreaming = { rtspServerStream.isStreaming || (::stream4kController.isInitialized && stream4kController.isStreaming()) },
+            getLocalIp = { getLocalIpAddress() }
+        )
+
         if (hasCameraPermission()) {
             statusText.text = "Ready. Start the camera server. Windows can use the URL or --auto-discover."
         } else {
             statusText.text = "Camera permission required."
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
+
+        setupThermalAndBatteryGuardrails()
     }
 
     private fun setupControls() {
@@ -304,10 +330,14 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
                 ?: Stream4kController.DEFAULT_STREAM_PORT
             stream4kStatsText.text = "4K UDP starting..."
             Thread({
-                val ladder = stream4kController.probeLadder()
+                val targetW = currentProfile.width
+                val targetH = currentProfile.height
+                val targetFps = currentProfile.fps
+                val ladder = stream4kController.resolveRequestedLadder(targetW, targetH, targetFps, 0)
+                    ?: stream4kController.probeLadder()
                 if (ladder == null) {
                     runOnUiThread {
-                        stream4kStatsText.text = "4K UDP unsupported on this device."
+                        stream4kStatsText.text = "UDP unsupported on this device."
                     }
                     return@Thread
                 }
@@ -316,9 +346,9 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
                     stream4kRunning = started
                     updateStream4kToggleButton()
                     stream4kStatsText.text = if (started) {
-                        "4K UDP streaming to $ip:$port (${ladder.summary})"
+                        "UDP streaming to $ip:$port (${ladder.summary})"
                     } else {
-                        "4K UDP start failed."
+                        "UDP start failed."
                     }
                 }
             }, "PhoneCam4kStart").apply {
@@ -403,6 +433,7 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
             StreamProfile.EFFICIENT -> R.id.profileEfficient
             StreamProfile.BALANCED -> R.id.profileBalanced
             StreamProfile.MOTION -> R.id.profileMotion
+            StreamProfile.FHD_30FPS, StreamProfile.FHD_60FPS -> R.id.profileFhd60
         }
     }
 
@@ -410,6 +441,7 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
         return when (viewId) {
             R.id.profileBalanced -> StreamProfile.BALANCED
             R.id.profileMotion -> StreamProfile.MOTION
+            R.id.profileFhd60 -> StreamProfile.FHD_60FPS
             else -> StreamProfile.EFFICIENT
         }
     }
@@ -605,15 +637,35 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
             updateZoomLabel()
         }
 
-        if (!rtspServerStream.isStreaming) {
-            rtspServerStream.startStream()
+        if (!stream4kRunning && !stream4kController.isStreaming()) {
+            val targetW = currentProfile.width
+            val targetH = currentProfile.height
+            val targetFps = currentProfile.fps
+            val ip = stream4kTargetIpEdit.text.toString().trim().ifEmpty {
+                stream4kController.lastPeerAddress?.hostAddress ?: lastReceiverIp ?: "127.0.0.1"
+            }
+            val port = stream4kTargetPortEdit.text.toString().toIntOrNull()
+                ?: Stream4kController.DEFAULT_STREAM_PORT
+
+            Thread({
+                val ladder = stream4kController.resolveRequestedLadder(targetW, targetH, targetFps, 0)
+                    ?: stream4kController.probeLadder()
+                if (ladder != null) {
+                    val started = stream4kController.start(ladder, ip, port)
+                    runOnUiThread {
+                        stream4kRunning = started
+                        updateStream4kToggleButton()
+                        connectionState = if (started) "Streaming 1080p60 UDP" else "UDP Start Failed"
+                        updateStreamStatusText()
+                        statusText.text = if (started) "Streaming ${ladder.summary} to $ip:$port" else "UDP start failed."
+                    }
+                }
+            }, "MainStartStream").apply {
+                isDaemon = true
+                start()
+            }
             startDiscoveryBeacon()
             cancelBlackout()
-            val url = buildRtspUrl()
-            connectionState = "Waiting for receiver"
-            latestBitrateBps = null
-            updateStreamStatusText()
-            statusText.text = "Streaming: $url. ${currentProfile.summary}. Discovery beacon active."
         }
     }
 
@@ -624,9 +676,29 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
         previewBadgeText.setTextColor(if (previewFrameSeen) PREVIEW_LIVE_COLOR else PREVIEW_STARTING_COLOR)
     }
 
+    private fun computeConnectionBadgeText(): String {
+        val isClientConnected = rtspServerStream.isStreaming || (::stream4kController.isInitialized && stream4kController.isStreaming())
+        val isLoopbackPeer = ::stream4kController.isInitialized && stream4kController.isLoopbackClient()
+        val isUdpMode = ::stream4kController.isInitialized && stream4kController.isStreaming() && !stream4kController.isTcpActive()
+
+        return if (isClientConnected) {
+            UsbConnectionMonitor.classifyTransport(
+                isClientConnected = true,
+                isLoopbackPeer = isLoopbackPeer,
+                isUsbConnected = isUsbConnected,
+                isAdbActive = isAdbActive,
+                isUdpMode = isUdpMode
+            ).getBadgeText()
+        } else {
+            "Waiting for receiver (USB / WiFi)"
+        }
+    }
+
     private fun streamStatusLine(): String {
         val status = currentStreamStatus()
+        val badge = computeConnectionBadgeText()
         return listOf(
+            "Transport: $badge",
             "Streaming: ${buildRtspUrl()}",
             currentProfile.summary,
             "Camera: ${status.cameraName}",
@@ -643,7 +715,9 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
 
     private fun streamHeadlineLine(): String {
         val status = currentStreamStatus()
+        val badge = computeConnectionBadgeText()
         return listOf(
+            "Badge: $badge",
             "Preview: ${status.previewState}",
             "Camera: ${status.cameraName}",
             "Output rotation: ${effectiveStreamRotationCorrection()} deg",
@@ -772,7 +846,8 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
     }
 
     private fun updateRtspUrl() {
-        urlText.text = buildRtspUrl()
+        val ip = getLocalIpAddress()
+        urlText.text = "Phone IP: $ip\n(Stream4K: $ip:47822  |  RTSP: rtsp://$ip:8554/)"
     }
 
     private fun buildRtspUrl(): String {
@@ -780,6 +855,9 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
     }
 
     private fun startDiscoveryBeacon() {
+        if (::beaconBroadcaster.isInitialized && !beaconBroadcaster.isRunning()) {
+            beaconBroadcaster.start()
+        }
         if (discoveryBeaconRunning) return
         discoveryBeaconRunning = true
         discoveryBeaconThread = Thread({
@@ -817,6 +895,9 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
     }
 
     private fun stopDiscoveryBeacon() {
+        if (::beaconBroadcaster.isInitialized) {
+            beaconBroadcaster.stop()
+        }
         discoveryBeaconRunning = false
         discoveryBeaconThread?.interrupt()
         discoveryBeaconThread = null
@@ -1183,11 +1264,71 @@ class RtspMainActivity : AppCompatActivity(), ConnectChecker {
         }
     }
 
+    private var powerManager: android.os.PowerManager? = null
+    private var thermalListener: android.os.PowerManager.OnThermalStatusChangedListener? = null
+    private var powerSaveReceiver: android.content.BroadcastReceiver? = null
+
+    private fun setupThermalAndBatteryGuardrails() {
+        powerManager = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val listener = android.os.PowerManager.OnThermalStatusChangedListener { status ->
+                if (status >= android.os.PowerManager.THERMAL_STATUS_MODERATE) {
+                    uiHandler.post {
+                        if (::stream4kController.isInitialized && stream4kController.isStreaming()) {
+                            stream4kController.triggerThermalOrBatteryStepDown("OS Thermal $status")
+                        }
+                    }
+                }
+            }
+            try {
+                powerManager?.addThermalStatusListener(listener)
+                thermalListener = listener
+            } catch (_: Exception) {}
+        }
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: android.content.Intent) {
+                if (android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED == intent.action) {
+                    if (powerManager?.isPowerSaveMode == true) {
+                        uiHandler.post {
+                            if (::stream4kController.isInitialized && stream4kController.isStreaming()) {
+                                stream4kController.triggerThermalOrBatteryStepDown("Power Save Enabled")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try {
+            registerReceiver(receiver, android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED))
+            powerSaveReceiver = receiver
+        } catch (_: Exception) {}
+    }
+
+    private fun teardownThermalAndBatteryGuardrails() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            thermalListener?.let {
+                try { powerManager?.removeThermalStatusListener(it) } catch (_: Exception) {}
+            }
+            thermalListener = null
+        }
+        powerSaveReceiver?.let {
+            try { unregisterReceiver(it) } catch (_: Exception) {}
+        }
+        powerSaveReceiver = null
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        teardownThermalAndBatteryGuardrails()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         cancelBlackout()
         stopDiscoveryBeacon()
+        if (::usbMonitor.isInitialized) {
+            usbMonitor.stop()
+        }
+        if (::beaconBroadcaster.isInitialized) {
+            beaconBroadcaster.stop()
+        }
         if (::stream4kController.isInitialized) {
             stream4kController.listener = null
             stream4kController.stop()
