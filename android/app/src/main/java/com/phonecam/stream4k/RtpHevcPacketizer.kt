@@ -18,9 +18,12 @@ class RtpHevcPacketizer(
     private var sequenceNumber = initialSequenceNumber and 0xFFFF
     private val history = arrayOfNulls<ByteArray>(4096)
 
+    init { require(mtu in 16..65507) { "MTU must hold an RTP/FU header and payload" } }
+
+    @Synchronized
     fun getPacket(seq: Int): ByteArray? {
-        val idx = ((seq % 4096) + 4096) % 4096
-        val packet = synchronized(history) { history[idx] } ?: return null
+        if (seq !in 0..65535) return null
+        val packet = history[seq % history.size] ?: return null
         val packetSeq = ((packet[2].toInt() and 0xFF) shl 8) or (packet[3].toInt() and 0xFF)
         return if (packetSeq == (seq and 0xFFFF)) packet else null
     }
@@ -30,7 +33,9 @@ class RtpHevcPacketizer(
      * when the access unit carries no sendable NAL units (e.g. only AUDs).
      * Never throws on malformed input.
      */
+    @Synchronized
     fun packetize(accessUnit: ByteArray, ptsUs: Long): List<ByteArray> {
+        if (accessUnit.size > 8 * 1024 * 1024) return emptyList()
         val timestamp = ptsUs * RTP_CLOCK_HZ / 1_000_000L
         val rawNals = splitAnnexB(accessUnit).filter { nal ->
             nal.size >= HEVC_NAL_HEADER_SIZE && nalType(nal) != NAL_TYPE_AUD

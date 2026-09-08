@@ -4,6 +4,7 @@
 #endif
 #include "rtp_hevc.h"
 #include "playout_buffer.h"
+#include "latency_controller.h"
 #include <string>
 #include <vector>
 #include <atomic>
@@ -126,10 +127,11 @@ public:
     PhoneCamClient(TransportMode mode, const std::string& host, int controlPort = 47822, int mediaPort = 5004);
     ~PhoneCamClient();
 
-    bool start(int targetWidth = 3840, int targetHeight = 2160, int targetFps = 60);
+    bool start(int targetWidth = 1280, int targetHeight = 720, int targetFps = 30, socket_t connectedSocket = INVALID_SOCKET_VAL);
     void stop();
+    void setPlayoutDelayMs(int milliseconds) { manualDelayMs_ = milliseconds; playoutBuffer_.setTargetDelay(milliseconds); }
+    bool isRunning() const { return running_.load(); }
     void requestKeyFrame() { sendJson(makePliMessage()); }
-
     ClientState getState() const { return state_.load(); }
 
     using FrameCallback = std::function<void(const uint8_t* data, size_t len, uint32_t timestamp, bool complete)>;
@@ -141,6 +143,7 @@ public:
         double lossPercent = 0.0;
         uint64_t nackRecoveries = 0;
         double jitterMs = 0.0;
+        int playoutDelayMs = 0;
         double networkFps = 0.0;
         double decodeFps = 0.0;
         double avgFrameAgeMs = 0.0;
@@ -151,6 +154,8 @@ public:
         std::string congestionState = "normal";
     };
     ClientStats getStats();
+    struct NegotiatedFormat { int width = 0, height = 0, fps = 0; };
+    NegotiatedFormat negotiatedFormat();
 
     void reportDecodedFrame(uint32_t rtpTimestamp);
     void recordLatencySample(double latencyMs);
@@ -166,6 +171,7 @@ private:
     void keepaliveThreadFunc();
     void playoutThreadFunc();
 
+    bool receiveExact(uint8_t* data, size_t size);
     void sendJson(const std::string& json);
     void sendBinary(const std::vector<uint8_t>& data);
     void handleControlMessage(const std::string& json);
@@ -186,8 +192,14 @@ private:
     std::atomic<ClientState> state_{ClientState::Disconnected};
     std::atomic<bool> running_{false};
     std::atomic<bool> isReconnecting_{false};
-    std::chrono::steady_clock::time_point lastPacketReceivedTime_;
+    std::atomic<int64_t> lastPacketReceivedMs_{0};
     std::mutex reconnectMutex_;
+    std::mutex sendMutex_;
+    bool winsockStarted_ = false;
+    bool awaitingKeyFrame_ = true;
+    std::atomic<int> manualDelayMs_{-1};
+    LatencyController latency_;
+    std::atomic<int> adaptiveDelayMs_{10};
     socket_t controlSocket_;
     socket_t mediaSocket_;
 
@@ -200,10 +212,12 @@ private:
     PlayoutBuffer playoutBuffer_;
     FrameCallback frameCallback_;
 
-    sockaddr_in controlServerAddr_;
+    sockaddr_in controlServerAddr_{};
+    std::chrono::steady_clock::time_point lastPliTime_{};
 
     // Stats
     std::mutex statsMutex_;
+    NegotiatedFormat negotiatedFormat_;
     uint64_t totalPacketsReceived_ = 0;
     uint64_t totalBytesReceived_ = 0;
     uint64_t packetsLost_ = 0;
@@ -222,6 +236,8 @@ private:
 
     bool hasFirstTimestamp_ = false;
     uint32_t firstRtpTimestamp_ = 0;
+    uint32_t lastRtpTimestamp_ = 0;
+    int64_t elapsedRtpTicks_ = 0;
     std::chrono::steady_clock::time_point firstFrameTime_;
 
     int targetWidth_ = 1280;

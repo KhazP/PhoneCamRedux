@@ -3,6 +3,19 @@ import XCTest
 
 final class PhoneCamSendTests: XCTestCase {
 
+    func testSharedReceiverAddressVectors() {
+        for (code, ip) in [("PC-R2M0-2AGG", "192.168.1.42"), ("PC-1800-01F7", "10.0.0.5"), ("PC-NG80-G2A2", "172.16.8.9")] {
+            XCTAssertEqual(ReceiverAddress.parse(code)?.host, ip)
+            XCTAssertEqual(ReceiverAddress.parse(code)?.port, 47823)
+        }
+        XCTAssertEqual(ReceiverAddress.parse(" pc-r2m0-2agg ")?.host, "192.168.1.42")
+        XCTAssertNil(ReceiverAddress.parse("PC-R2M0-2AGH"))
+        XCTAssertEqual(ReceiverAddress.parse("pc.local:12345")?.port, 12345)
+        XCTAssertNil(ReceiverAddress.parse("pc.local:0"))
+        XCTAssertNil(ReceiverAddress.parse("pc.local:65536"))
+        XCTAssertNil(ReceiverAddress.parse("https://pc.local"))
+    }
+
     private func nal(type: Int, size: Int) -> Data {
         var bytes = Data(repeating: 0, count: size)
         bytes[0] = UInt8((type << 1) & 0xFF)
@@ -196,17 +209,16 @@ final class PhoneCamSendTests: XCTestCase {
         XCTAssertEqual(packets[0], retrieved)
     }
 
-    private func hexToBytes(_ hex: String) -> Data {
-        var hex = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: " ", with: "")
-        hex = hex.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")
-        var data = Data(capacity: hex.count / 2)
-        var index = hex.startIndex
-        while index < hex.endIndex {
-            let nextIndex = hex.index(index, offsetBy: 2)
-            if let byte = UInt8(hex[index..<nextIndex], radix: 16) {
-                data.append(byte)
-            }
-            index = nextIndex
+    private func hexToBytes(_ hex: String) throws -> Data {
+        let compact = hex.filter { !$0.isWhitespace }
+        guard compact.count.isMultiple(of: 2) else { throw NSError(domain: "ProtocolVector", code: 1) }
+        var data = Data()
+        var index = compact.startIndex
+        while index < compact.endIndex {
+            guard let next = compact.index(index, offsetBy: 2, limitedBy: compact.endIndex),
+                  let byte = UInt8(compact[index..<next], radix: 16) else { throw NSError(domain: "ProtocolVector", code: 2) }
+            data.append(byte)
+            index = next
         }
         return data
     }
@@ -216,7 +228,8 @@ final class PhoneCamSendTests: XCTestCase {
         let projectRoot = thisFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let fileUrl = projectRoot.appendingPathComponent(path)
         let content = try String(contentsOf: fileUrl, encoding: .utf8)
-        return hexToBytes(content)
+        if content.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") { return Data(content.utf8) }
+        return try hexToBytes(content)
     }
 
     func testR1ConformanceSingleNal() throws {
@@ -318,7 +331,7 @@ final class PhoneCamSendTests: XCTestCase {
 
     func testR1ConformanceFeedbackExtendedJson() throws {
         let bytes = try readHexFile("docs/protocol-vectors/feedback_extended_json.hex")
-        let jsonStr = String(data: bytes, encoding: .utf8)!
+        let jsonStr = try XCTUnwrap(String(data: bytes, encoding: .utf8))
         XCTAssertTrue(jsonStr.contains("\"version\":\"1.1\""))
         XCTAssertTrue(jsonStr.contains("\"type\":\"feedback\""))
         XCTAssertTrue(jsonStr.contains("\"congestion_state\":\"normal\""))
@@ -326,7 +339,7 @@ final class PhoneCamSendTests: XCTestCase {
 
     func testR1ConformanceLadder1080p30Connect() throws {
         let bytes = try readHexFile("docs/protocol-vectors/ladder_1080p30_connect.hex")
-        let jsonStr = String(data: bytes, encoding: .utf8)!
+        let jsonStr = try XCTUnwrap(String(data: bytes, encoding: .utf8))
         XCTAssertTrue(jsonStr.contains("\"type\":\"connect\""))
         XCTAssertTrue(jsonStr.contains("\"width\":1920"))
         XCTAssertTrue(jsonStr.contains("\"height\":1080"))
@@ -382,10 +395,10 @@ final class PhoneCamSendTests: XCTestCase {
     }
 
     func testControlClientH264AndMjpegLadders() {
-        let client = ControlClient()
-        XCTAssertNotNil(client.availableLadders.first(where: { $0.codec == .h264 }))
-        XCTAssertNotNil(client.availableLadders.first(where: { $0.codec == .mjpeg }))
-        XCTAssertNotNil(client.availableLadders.first(where: { $0.codec == .hevc }))
+        let modes = ControlClient.candidateLadders
+        XCTAssertNotNil(modes.first(where: { $0.codec == .h264 }))
+        XCTAssertNotNil(modes.first(where: { $0.codec == .mjpeg }))
+        XCTAssertNotNil(modes.first(where: { $0.codec == .hevc }))
     }
 
     func testCaptureEncoderConfiguration() {
@@ -394,4 +407,26 @@ final class PhoneCamSendTests: XCTestCase {
         XCTAssertEqual(encoder.codec, .h264)
         XCTAssertEqual(encoder.cameraPosition, .front)
     }
+    func testEveryFragmentIsCachedAfterPayloadConstruction() {
+        let packetizer = RtpSwiftPacketizer()
+        let packets = packetizer.packetize(accessUnit: annexB(nal(type: 19, size: 9000)), ptsUs: 1_000_000)
+        XCTAssertGreaterThan(packets.count, 1)
+        for packet in packets {
+            let seq = (Int(packet[2]) << 8) | Int(packet[3])
+            XCTAssertEqual(packetizer.getPacket(seq: seq), packet)
+        }
+        XCTAssertNil(packetizer.getPacket(seq: -1))
+        XCTAssertNil(packetizer.getPacket(seq: 65536))
+    }
+
+    func testHighFrameRateTimestampsRemainCaptureTimestamps() {
+        for fps: Int64 in [120, 240] {
+            let packetizer = RtpSwiftPacketizer()
+            let packets = packetizer.packetize(accessUnit: annexB(nal(type: 19, size: 10)), ptsUs: 1_000_000 / fps)
+            let packet = packets[0]
+            let timestamp = (UInt32(packet[4]) << 24) | (UInt32(packet[5]) << 16) | (UInt32(packet[6]) << 8) | UInt32(packet[7])
+            XCTAssertLessThanOrEqual(abs(Int(timestamp) - Int(90_000 / fps)), 1)
+        }
+    }
+
 }

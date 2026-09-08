@@ -195,7 +195,7 @@ class RtpHevcPacketizerTest {
         val nal = nal(19, 10)
         val packets = packetizer.packetize(annexB(nal), ptsUs = 0L)
         val firstSeq = ((packets[0][2].toInt() and 0xFF) shl 8) or (packets[0][3].toInt() and 0xFF)
-        
+
         // Negative lookup should safely map modulo 4096
         val negativeSeq = firstSeq - 4096
         val packet = packetizer.getPacket(negativeSeq)
@@ -257,25 +257,25 @@ class RtpHevcPacketizerTest {
         assertEquals(0x80.toByte(), bytes[0]) // V=2
         assertEquals(96, bytes[1].toInt() and 0x7F) // PT=96
         assertEquals(0, bytes[1].toInt() and 0x80) // Marker bit should be 0
-        
+
         // Sequence number: 0x1f00
         val seq = ((bytes[2].toInt() and 0xFF) shl 8) or (bytes[3].toInt() and 0xFF)
         assertEquals(0x1F00, seq)
-        
+
         // Timestamp: 0x0004e200
         val ts = ((bytes[4].toLong() and 0xFF) shl 24) or
                  ((bytes[5].toLong() and 0xFF) shl 16) or
                  ((bytes[6].toLong() and 0xFF) shl 8) or
                  (bytes[7].toLong() and 0xFF)
         assertEquals(320000L, ts)
-        
+
         // SSRC: 0x50434b36
         val ssrc = ((bytes[8].toLong() and 0xFF) shl 24) or
                    ((bytes[9].toLong() and 0xFF) shl 16) or
                    ((bytes[10].toLong() and 0xFF) shl 8) or
                    (bytes[11].toLong() and 0xFF)
         assertEquals(0x50434B36L, ssrc)
-        
+
         // HEVC NAL Unit Header: 0x4001
         val nalHeader0 = bytes[12].toInt() and 0xFF
         val nalHeader1 = bytes[13].toInt() and 0xFF
@@ -290,16 +290,16 @@ class RtpHevcPacketizerTest {
         assertEquals(0x80.toByte(), bytes[0]) // V=2
         assertEquals(96, bytes[1].toInt() and 0x7F)
         assertEquals(0, bytes[1].toInt() and 0x80) // Marker = 0
-        
+
         val seq = ((bytes[2].toInt() and 0xFF) shl 8) or (bytes[3].toInt() and 0xFF)
         assertEquals(0x1F01, seq)
-        
+
         // FU indicator: 0x6201
         val fuInd0 = bytes[12].toInt() and 0xFF
         val fuInd1 = bytes[13].toInt() and 0xFF
         assertEquals(49, (fuInd0 shr 1) and 0x3F) // FU NAL type
         assertEquals(1, fuInd1)
-        
+
         // FU header: 0x93
         val fuHdr = bytes[14].toInt() and 0xFF
         assertTrue(fuHdr and 0x80 != 0) // Start bit set
@@ -314,16 +314,16 @@ class RtpHevcPacketizerTest {
         assertEquals(0x80.toByte(), bytes[0]) // V=2
         assertEquals(96, bytes[1].toInt() and 0x7F)
         assertTrue(bytes[1].toInt() and 0x80 != 0) // Marker = 1
-        
+
         val seq = ((bytes[2].toInt() and 0xFF) shl 8) or (bytes[3].toInt() and 0xFF)
         assertEquals(0x1F02, seq)
-        
+
         // FU indicator: 0x6201
         val fuInd0 = bytes[12].toInt() and 0xFF
         val fuInd1 = bytes[13].toInt() and 0xFF
         assertEquals(49, (fuInd0 shr 1) and 0x3F) // FU NAL type
         assertEquals(1, fuInd1)
-        
+
         // FU header: 0x53
         val fuHdr = bytes[14].toInt() and 0xFF
         assertFalse(fuHdr and 0x80 != 0) // Start bit not set
@@ -337,18 +337,18 @@ class RtpHevcPacketizerTest {
         assertTrue(bytes.size >= 20)
         assertEquals(0x90.toByte(), bytes[0]) // V=2, X=1 (Extension bit set)
         assertEquals(96, bytes[1].toInt() and 0x7F) // PT=96
-        
+
         val seq = ((bytes[2].toInt() and 0xFF) shl 8) or (bytes[3].toInt() and 0xFF)
         assertEquals(8000, seq)
-        
+
         // Extension profile BEDE
         val prof = ((bytes[12].toInt() and 0xFF) shl 8) or (bytes[13].toInt() and 0xFF)
         assertEquals(0xBEDE, prof)
-        
+
         // Extension length = 1 word
         val len = ((bytes[14].toInt() and 0xFF) shl 8) or (bytes[15].toInt() and 0xFF)
         assertEquals(1, len)
-        
+
         // Element header 0x13 (ID=1, L=3 -> 4 bytes)
         assertEquals(0x13.toByte(), bytes[16])
     }
@@ -398,4 +398,30 @@ class RtpHevcPacketizerTest {
     private fun annexB(vararg nals: ByteArray): ByteArray {
         return nals.fold(ByteArray(0)) { acc, nal -> acc + byteArrayOf(0, 0, 1) + nal }
     }
+    @org.junit.Test
+    fun invalidNackSequencesAreIgnored() {
+        val packetizer = RtpHevcPacketizer()
+        org.junit.Assert.assertNull(packetizer.getPacket(-1))
+        org.junit.Assert.assertNull(packetizer.getPacket(65536))
+    }
+
+    @org.junit.Test(expected = IllegalArgumentException::class)
+    fun impossibleMtuIsRejectedInsteadOfLoopingForever() {
+        RtpHevcPacketizer(mtu = 15)
+    }
+
+    @org.junit.Test
+    fun allFragmentHistoryContainsFinalPayloadAndMarker() {
+        val packetizer = RtpHevcPacketizer()
+        val au = ByteArray(9000) { 7 }.also {
+            it[0] = 0; it[1] = 0; it[2] = 1; it[3] = 0x26; it[4] = 1
+        }
+        val packets = packetizer.packetize(au, 1_000_000)
+        org.junit.Assert.assertTrue(packets.size > 1)
+        for (packet in packets) {
+            val seq = ((packet[2].toInt() and 255) shl 8) or (packet[3].toInt() and 255)
+            org.junit.Assert.assertArrayEquals(packet, packetizer.getPacket(seq))
+        }
+    }
+
 }

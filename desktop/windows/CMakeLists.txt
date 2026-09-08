@@ -14,25 +14,32 @@ if(MSVC)
 endif()
 
 if(NOT TARGET phonecam-core)
+  include(CTest)
+  find_package(Threads REQUIRED)
   add_library(phonecam-core STATIC
-    ../core/rtp_hevc.cpp
-    ../core/rtp_hevc.h
-    ../core/control_parser.cpp
-    ../core/control_parser.h
-    ../core/playout_buffer.cpp
-    ../core/playout_buffer.h
-    ../core/phonecam_client.cpp
-    ../core/phonecam_client.h
-    ../core/discovery.cpp
-    ../core/discovery.h
-    ../core/phonecam_beacon.cpp
-    ../core/phonecam_beacon.h
-    ../core/transport_policy.cpp
-    ../core/transport_policy.h
-  )
-  target_include_directories(phonecam-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../core")
+    ../core/rtp_hevc.cpp ../core/control_parser.cpp ../core/playout_buffer.cpp
+    ../core/phonecam_client.cpp ../core/discovery.cpp ../core/receiver_connection.cpp
+    ../core/phonecam_beacon.cpp ../core/transport_policy.cpp)
+  target_include_directories(phonecam-core PUBLIC ../core)
+  target_link_libraries(phonecam-core PUBLIC Threads::Threads)
   if(WIN32)
-    target_link_libraries(phonecam-core PUBLIC ws2_32)
+    target_compile_definitions(phonecam-core PUBLIC NOMINMAX)
+    target_link_libraries(phonecam-core PUBLIC ws2_32 iphlpapi dnsapi)
+  endif()
+  if(BUILD_TESTING)
+  add_executable(pipeline-tests ../tests/pipeline_tests.cpp)
+  target_link_libraries(pipeline-tests PRIVATE phonecam-core)
+  add_test(NAME pipeline-memory-tests COMMAND pipeline-tests)
+  add_test(NAME pipeline-network-tests COMMAND pipeline-tests --network)
+  set_tests_properties(pipeline-network-tests PROPERTIES TIMEOUT 30)
+    add_executable(conformance-tests ../tests/conformance_tests.cpp)
+    target_link_libraries(conformance-tests PRIVATE phonecam-core)
+    if(MSVC)
+      target_compile_options(conformance-tests PRIVATE /UNDEBUG)
+    else()
+      target_compile_options(conformance-tests PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME conformance-tests COMMAND conformance-tests "${CMAKE_CURRENT_SOURCE_DIR}/../../docs/protocol-vectors")
   endif()
 endif()
 
@@ -58,6 +65,7 @@ find_library(FFMPEG_SWSCALE swscale PATHS "${FFMPEG_ROOT}/lib" "$ENV{FFMPEG_ROOT
 if(NOT FFMPEG_INCLUDE_DIR OR NOT FFMPEG_AVFORMAT OR NOT FFMPEG_AVCODEC OR NOT FFMPEG_AVUTIL OR NOT FFMPEG_SWSCALE)
   message(WARNING "FFmpeg not found. Skipping phonecam-receiver build.")
 else()
+  if(WIN32)
   # Media Foundation Custom Media Source COM DLL
   add_library(phonecam-mf-source SHARED
     src/mf_source_dll.cpp
@@ -73,6 +81,11 @@ else()
     src/virtual_camera_ipc.h
   )
 
+  else()
+    add_executable(phonecam-receiver src/portable_receiver.cpp)
+    target_compile_definitions(phonecam-receiver PRIVATE PHONECAM_WITH_SOFTCAM=0)
+  endif()
+
   target_include_directories(phonecam-receiver PRIVATE "${FFMPEG_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../core")
   target_link_libraries(phonecam-receiver PRIVATE
     phonecam-core
@@ -83,8 +96,10 @@ else()
   )
 
   if(WIN32)
-    target_link_libraries(phonecam-receiver PRIVATE user32 gdi32 ws2_32 d3d11 dxgi mfplat mf mfuuid mfreadwrite ole32 oleaut32 shlwapi advapi32)
+    target_link_libraries(phonecam-receiver PRIVATE user32 gdi32 ws2_32 shell32 d3d11 dxgi mfplat mf mfuuid mfreadwrite ole32 oleaut32 shlwapi advapi32)
     add_dependencies(phonecam-receiver phonecam-mf-source)
+    add_custom_command(TARGET phonecam-receiver POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/scripts/Install-PhoneCamFirewallRules.ps1" "$<TARGET_FILE_DIR:phonecam-receiver>")
 
     # PhoneCam Camera Verifier (Standalone Out-of-Process Executable)
     add_executable(phonecam-camera-verifier
@@ -93,7 +108,7 @@ else()
       src/mf_virtual_camera.h
       src/virtual_camera_ipc.h
     )
-    target_link_libraries(phonecam-camera-verifier PRIVATE user32 gdi32 ws2_32 d3d11 dxgi mfplat mf mfuuid mfreadwrite ole32 oleaut32 shlwapi advapi32)
+    target_link_libraries(phonecam-camera-verifier PRIVATE user32 gdi32 ws2_32 shell32 d3d11 dxgi mfplat mf mfuuid mfreadwrite ole32 oleaut32 shlwapi advapi32)
 
     # Frame Server Source Compliance Test
     add_executable(test-source-compliance
@@ -133,4 +148,10 @@ else()
       )
     endif()
   endif()
+endif()
+
+if(BUILD_TESTING AND TARGET phonecam-receiver)
+  add_test(NAME receiver-self-test COMMAND phonecam-receiver --self-test --frames 3 --fps 240 --no-preview --no-softcam)
+  add_test(NAME receiver-invalid-fps COMMAND phonecam-receiver --self-test --fps nan --no-preview --no-softcam)
+  set_tests_properties(receiver-invalid-fps PROPERTIES WILL_FAIL TRUE)
 endif()

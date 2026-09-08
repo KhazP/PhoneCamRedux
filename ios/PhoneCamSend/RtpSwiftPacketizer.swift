@@ -21,12 +21,15 @@ public class RtpSwiftPacketizer {
     public private(set) var codec: VideoCodec
     private var history = [Data?](repeating: nil, count: 4096)
 
+    private let lock = NSLock()
+
     public init(
         mtu: Int = defaultMtu,
         ssrc: UInt32 = defaultSsrc,
         initialSequenceNumber: UInt16 = 0x1F00,
         codec: VideoCodec = .hevc
     ) {
+        precondition((24...65507).contains(mtu), "MTU must hold RTP/FU headers and payload")
         self.mtu = mtu
         self.ssrc = ssrc
         self.sequenceNumber = initialSequenceNumber
@@ -34,12 +37,16 @@ public class RtpSwiftPacketizer {
     }
 
     public func getPacket(seq: Int) -> Data? {
-        guard let packet = history[seq % 4096] else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        guard (0...65535).contains(seq) else { return nil }
+        guard let packet = history[seq % history.count] else { return nil }
         let packetSeq = (Int(packet[2]) << 8) | Int(packet[3])
         return packetSeq == seq ? packet : nil
     }
 
     public func packetize(accessUnit: Data, ptsUs: Int64) -> [Data] {
+        lock.lock(); defer { lock.unlock() }
+        guard accessUnit.count <= 8 * 1024 * 1024 else { return [] }
         let timestamp = UInt32((ptsUs * Self.rtpClockHz / 1_000_000) & 0xFFFFFFFF)
 
         switch codec {
@@ -64,6 +71,10 @@ public class RtpSwiftPacketizer {
                 let lastSeq = (sequenceNumber &- 1) & 0xFFFF
                 history[Int(lastSeq) % 4096] = last
             }
+            for packet in packets {
+                let seq = (Int(packet[2]) << 8) | Int(packet[3])
+                history[seq % history.count] = packet
+            }
             return packets
 
         case .h264:
@@ -87,6 +98,10 @@ public class RtpSwiftPacketizer {
                 packets[packets.count - 1] = last
                 let lastSeq = (sequenceNumber &- 1) & 0xFFFF
                 history[Int(lastSeq) % 4096] = last
+            }
+            for packet in packets {
+                let seq = (Int(packet[2]) << 8) | Int(packet[3])
+                history[seq % history.count] = packet
             }
             return packets
 
@@ -113,6 +128,10 @@ public class RtpSwiftPacketizer {
                 history[Int(lastSeq) % 4096] = last
             }
 
+            for packet in packets {
+                let seq = (Int(packet[2]) << 8) | Int(packet[3])
+                history[seq % history.count] = packet
+            }
             return packets
         }
     }
@@ -190,7 +209,6 @@ public class RtpSwiftPacketizer {
         packet[2] = UInt8((sequenceNumber >> 8) & 0xFF)
         packet[3] = UInt8(sequenceNumber & 0xFF)
 
-        history[Int(sequenceNumber) % 4096] = packet
         sequenceNumber = sequenceNumber &+ 1
 
         packet[4] = UInt8((timestamp >> 24) & 0xFF)

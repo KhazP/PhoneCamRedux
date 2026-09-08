@@ -106,8 +106,11 @@ jobs:
       - name: Upload receiver binary
         uses: actions/upload-artifact@v4
         with:
-          name: phonecam-windows-receiver-preview-only
-          path: build/windows-receiver/Release/phonecam-receiver.exe
+          name: phonecam-windows-media-foundation
+          path: |
+            build/windows-receiver/Release/*.exe
+            build/windows-receiver/Release/*.dll
+            build/windows-receiver/Release/Install-PhoneCamFirewallRules.ps1
 
   mac-receiver:
     name: macOS receiver dev build
@@ -146,56 +149,36 @@ jobs:
             build/macos-receiver/phonecam-receiver
             dist/PhoneCam-Mac/PhoneCam Receiver.app/**
 
-  windows-softcam-receiver:
-    name: Windows receiver with Softcam
-    runs-on: windows-latest
-
+  pipeline-sanitizers:
+    name: Pipeline memory and lifecycle sanitizers
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - name: Configure ASan and UBSan core tests
+        run: >-
+          cmake -S desktop -B build/sanitizers -DPHONECAM_TARGET=core
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - run: cmake --build build/sanitizers --parallel 2
+      - run: ctest --test-dir build/sanitizers --output-on-failure
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
 
-      - name: Set up MSBuild
-        uses: microsoft/setup-msbuild@v2
-
-      - name: Locate vcpkg
-        shell: pwsh
+  ios:
+    name: iOS simulator regressions
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test sender
         run: |
-          if (-not $env:VCPKG_INSTALLATION_ROOT) {
-            $env:VCPKG_INSTALLATION_ROOT = "C:\vcpkg"
-          }
-          $toolchain = Join-Path $env:VCPKG_INSTALLATION_ROOT "scripts\buildsystems\vcpkg.cmake"
-          if (-not (Test-Path $toolchain)) {
-            throw "vcpkg toolchain not found at $toolchain"
-          }
-          "VCPKG_INSTALLATION_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Build PhoneCam-branded Softcam
-        shell: pwsh
-        run: |
-          .\desktop\windows\scripts\Prepare-PhoneCamSoftcam.ps1 `
-            -Destination "$env:RUNNER_TEMP\phonecam-softcam"
-
-      - name: Configure receiver with Softcam
-        shell: pwsh
-        run: |
-          cmake -S desktop/windows -B build/windows-softcam-receiver `
-            -G "Visual Studio 17 2022" -A x64 `
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows `
-            -DSOFTCAM_ROOT="$env:RUNNER_TEMP\phonecam-softcam" `
-            -DPHONECAM_WITH_SOFTCAM=ON `
-            -DPHONECAM_REQUIRE_SOFTCAM=ON
-
-      - name: Build receiver with Softcam
-        shell: pwsh
-        run: cmake --build build/windows-softcam-receiver --config Release
-
-      - name: Run Softcam-linked receiver CTest suite
-        shell: pwsh
-        run: ctest --test-dir build/windows-softcam-receiver -C Release --output-on-failure
-
-      - name: Upload Softcam-linked receiver binary
-        uses: actions/upload-artifact@v4
+          device_id=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          xcodebuild -project ios/PhoneCamSend.xcodeproj -scheme PhoneCamSend \
+            -destination "platform=iOS Simulator,id=$device_id" \
+            -parallel-testing-enabled NO -resultBundlePath build/ios-tests.xcresult test
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: phonecam-windows-receiver-softcam
-          path: build/windows-softcam-receiver/Release/phonecam-receiver.exe
+          name: phonecam-ios-test-results
+          path: build/ios-tests.xcresult

@@ -57,8 +57,14 @@ extern "C" {
 #include "phonecam_beacon.h"
 #include "transport_policy.h"
 #include "mf_virtual_camera.h"
+#include "receiver_connection.h"
+#include "connection_panel.h"
+#include <csignal>
+#include <cmath>
 
 namespace {
+
+volatile std::sig_atomic_t listenRunning = 1;
 
 constexpr int kDiscoveryPort = 47821;
 static std::mutex g_d3d11ContextMutex;
@@ -848,6 +854,11 @@ bool autoDetectAdbUsbTunnel(std::string& outHost, bool& outTcp) {
 }
 
 struct Options {
+  bool listen = false;
+  int listenPort = phonecam::kReceiverPort;
+  socket_t connectedSocket = INVALID_SOCKET_VAL;
+  bool automaticFormat = false;
+  int playoutDelayMs = -1;
   std::string connectHost;
   std::string rtspUrl;
   float fps = 60.0f;
@@ -940,13 +951,17 @@ Options parseOptions(int argc, char** argv) {
   Options options;
   const bool noArguments = argc == 1;
   if (noArguments) {
-    options.autoDiscover = true;
-    options.discover = true;
-    options.discoverSeconds = 15;
+    options.listen = true;
   }
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    if (arg == "--connect" && i + 1 < argc) {
+    if (arg == "--listen") {
+      options.listen = true;
+    } else if (arg == "--listen-port" && i + 1 < argc) {
+      options.listen = true; options.listenPort = std::stoi(argv[++i]);
+    } else if ((arg == "--playout-ms" || arg == "--jitter-ms") && i + 1 < argc) {
+      options.playoutDelayMs = std::stoi(argv[++i]);
+    } else if (arg == "--connect" && i + 1 < argc) {
       options.connectHost = argv[++i];
     } else if (arg == "--rtsp" && i + 1 < argc) {
       options.rtspUrl = argv[++i];
@@ -1060,13 +1075,17 @@ Options parseOptions(int argc, char** argv) {
       !options.installVirtualCamera && !options.removeVirtualCamera && !options.removeLegacyDirectShowSoftcam &&
       !options.selfTest && !options.beaconSelfTest && !options.discoverySelfTest && !options.pairCodeMismatchSelfTest &&
       !options.autoDiscoverySelectionSelfTest && !options.autoDiscoverySelfTest &&
-      !options.discover && !options.autoDiscover && !options.autoUsb && options.connectHost.empty() && options.rtspUrl.empty()) {
+      !options.listen && !options.discover && !options.autoDiscover && !options.autoUsb && options.connectHost.empty() && options.rtspUrl.empty()) {
     throw std::runtime_error("Missing --connect host or --rtsp URL.");
   }
   options.pairCode = normalizePairCode(options.pairCode);
   if (!options.pairCode.empty() && options.pairCode.size() != 6) {
     throw std::runtime_error("--pair-code must contain six digits.");
   }
+  if (!std::isfinite(options.fps) || options.fps < 1 || options.fps > 240 ||
+      options.width < 1 || options.width > 3840 || options.height < 1 || options.height > 2160 ||
+      options.listenPort < 1 || options.listenPort > 65535 || options.playoutDelayMs < -1 || options.playoutDelayMs > 1000)
+    throw std::runtime_error("Invalid format, listen port, or playout delay");
   options.discoverSeconds = std::clamp(options.discoverSeconds, 1, 30);
   return options;
 }
@@ -1127,7 +1146,9 @@ public:
     currentHeight = height;
     currentFps = fps > 0 ? static_cast<uint32_t>(fps + 0.5f) : 30;
     ensureStagingTexture(width, height);
-    return ipcWriter.open();
+    const bool opened = ipcWriter.open();
+    if (opened) std::cout << "Media Foundation virtual camera IPC active.\n";
+    return opened;
   }
 
   bool send(const Frame& frame) override {
@@ -1367,7 +1388,12 @@ static AVPixelFormat get_hw_format(AVCodecContext* ctx, const AVPixelFormat* pix
   return AV_PIX_FMT_NONE;
 }
 
-int runReceiver(const Options& options) {
+int runReceiver(const Options& initialOptions) {
+  Options options = initialOptions;
+  struct AcceptedSocket {
+    socket_t value;
+    ~AcceptedSocket() { if (value != INVALID_SOCKET_VAL) closesocket(value); }
+  } accepted{options.connectedSocket};
   const std::string targetLabel = !options.connectHost.empty() ? options.connectHost : options.rtspUrl;
 
   const AVCodec* decoder = avcodec_find_decoder(AV_CODEC_ID_HEVC);
@@ -1432,6 +1458,7 @@ int runReceiver(const Options& options) {
   std::vector<DecodedFrame> frameQueue;
   std::atomic<bool> allSinksClosed{false};
   std::atomic<int64_t> decodeErrors{0};
+  std::atomic<int64_t> differentSourceFrames{0};
 
   bool waitingForKeyframe = true;
   SwsContext* sws = nullptr;
@@ -1439,6 +1466,8 @@ int runReceiver(const Options& options) {
   phonecam::PhoneCamClient* clientPtr = nullptr;
 
   std::function<void(AVFrame*)> processDecodedFrame = [&](AVFrame* decoded) {
+    if (decoded->width != initialOptions.width || decoded->height != initialOptions.height) ++differentSourceFrames;
+    if (decoded->width <= 0 || decoded->height <= 0 || decoded->width > 3840 || decoded->height > 2160) { ++decodeErrors; return; }
     if (decoded->format == AV_PIX_FMT_D3D11 && g_d3d11Device) {
       if (g_nv12Pool.width != decoded->width || g_nv12Pool.height != decoded->height) {
         {
@@ -1451,7 +1480,9 @@ int runReceiver(const Options& options) {
           }
           frameQueue.clear();
         }
-        g_nv12Pool.release();
+        for (auto& pending : frameQueue) if (pending.gpuTexture) pending.gpuTexture->Release();
+  frameQueue.clear();
+  g_nv12Pool.release();
         g_nv12Pool.init(g_d3d11Device, decoded->width, decoded->height, DXGI_FORMAT_NV12);
       }
       ID3D11Texture2D* intermediateTex = g_nv12Pool.get();
@@ -1479,14 +1510,14 @@ int runReceiver(const Options& options) {
         df.gpuTexture = intermediateTex;
         {
           std::lock_guard<std::mutex> qLock(queueMutex);
-          if (frameQueue.size() > 5) {
+          if (!frameQueue.empty()) {
             auto &oldFrame = frameQueue.front();
             if (oldFrame.gpuTexture) {
               g_nv12Pool.put(oldFrame.gpuTexture);
             }
             frameQueue.erase(frameQueue.begin());
           }
-          frameQueue.push_back(df);
+          frameQueue.push_back(std::move(df));
         }
       }
     } else {
@@ -1495,9 +1526,8 @@ int runReceiver(const Options& options) {
         return;
       }
 
-      if (!sws || decoded->width != codec->width || decoded->height != codec->height) {
-        sws_freeContext(sws);
-        sws = sws_getContext(
+      {
+        sws = sws_getCachedContext(sws,
           decoded->width,
           decoded->height,
           static_cast<AVPixelFormat>(decoded->format),
@@ -1520,21 +1550,21 @@ int runReceiver(const Options& options) {
 
         {
           std::lock_guard<std::mutex> qLock(queueMutex);
-          if (frameQueue.size() > 5) {
+          if (!frameQueue.empty()) {
             auto &oldFrame = frameQueue.front();
             if (oldFrame.gpuTexture) {
               g_nv12Pool.put(oldFrame.gpuTexture);
             }
             frameQueue.erase(frameQueue.begin());
           }
-          frameQueue.push_back(df);
+          frameQueue.push_back(std::move(df));
         }
       }
     }
   };
 
   auto frameCallback = [&](const uint8_t* data, size_t len, uint32_t timestamp, bool complete) {
-    if (allSinksClosed) return;
+    if (allSinksClosed || len == 0 || len > 8 * 1024 * 1024) return;
 
     // Incomplete Access Unit Rejection
     if (!complete) {
@@ -1571,6 +1601,9 @@ int runReceiver(const Options& options) {
         waitingForKeyframe = false; // Keyframe gate open
       }
 
+      std::vector<uint8_t> padded(data, data + len);
+      padded.resize(len + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+      data = padded.data();
       if (parser) {
         uint8_t* poutbuf = nullptr;
         int poutbuf_size = 0;
@@ -1578,11 +1611,20 @@ int runReceiver(const Options& options) {
       }
 
       AVPacket* packet = av_packet_alloc();
+      if (!packet) { ++decodeErrors; return; }
       packet->data = const_cast<uint8_t*>(data);
       packet->size = static_cast<int>(len);
       packet->pts = timestamp;
 
       int rcSend = avcodec_send_packet(codec, packet);
+      if (rcSend == AVERROR(EAGAIN)) {
+        AVFrame* pending = av_frame_alloc();
+        if (pending) {
+          while (avcodec_receive_frame(codec, pending) == 0) { processDecodedFrame(pending); av_frame_unref(pending); }
+          av_frame_free(&pending);
+          rcSend = avcodec_send_packet(codec, packet);
+        }
+      }
       av_packet_free(&packet);
       if (rcSend < 0) {
         ++decodeErrors;
@@ -1595,10 +1637,12 @@ int runReceiver(const Options& options) {
       }
 
       AVFrame* decoded = av_frame_alloc();
+      if (!decoded) { ++decodeErrors; return; }
       int decodedCount = 0;
       int receiveRc = 0;
       while ((receiveRc = avcodec_receive_frame(codec, decoded)) == 0) {
         processDecodedFrame(decoded);
+        av_frame_unref(decoded);
         ++decodedCount;
       }
       av_frame_free(&decoded);
@@ -1635,14 +1679,22 @@ int runReceiver(const Options& options) {
 
   if (!options.rtspUrl.empty()) {
     demuxerThread = std::thread([&, rtspUrl = options.rtspUrl]() {
-      AVFormatContext* formatContext = nullptr;
+      AVFormatContext* formatContext = avformat_alloc_context();
+      if (!formatContext) { allSinksClosed = true; return; }
+      struct InterruptState { std::atomic<bool>* running; std::atomic<bool>* closed; std::chrono::steady_clock::time_point deadline; } interrupt{&demuxerRunning, &allSinksClosed, std::chrono::steady_clock::now() + std::chrono::seconds(5)};
+      formatContext->interrupt_callback = {[](void* opaque) -> int {
+        const auto& state = *static_cast<InterruptState*>(opaque);
+        return !state.running->load() || state.closed->load() || std::chrono::steady_clock::now() > state.deadline;
+      }, &interrupt};
       AVDictionary* opts = nullptr;
       av_dict_set(&opts, "rtsp_transport", "tcp", 0);
       av_dict_set(&opts, "stimeout", "5000000", 0);
 
       std::cout << "Opening RTSP URL: " << rtspUrl << "\n";
       int rcOpen = avformat_open_input(&formatContext, rtspUrl.c_str(), nullptr, &opts);
+      av_dict_free(&opts);
       if (rcOpen < 0) {
+        avformat_close_input(&formatContext);
         std::cerr << "Failed to open RTSP input: " << avError(rcOpen) << "\n";
         allSinksClosed = true;
         return;
@@ -1671,8 +1723,17 @@ int runReceiver(const Options& options) {
         return;
       }
 
+      const auto* parameters = formatContext->streams[videoStreamIndex]->codecpar;
+      const AVCodec* rtspDecoder = avcodec_find_decoder(parameters->codec_id);
+      avcodec_free_context(&codec);
+      codec = rtspDecoder ? avcodec_alloc_context3(rtspDecoder) : nullptr;
+      if (!codec || avcodec_parameters_to_context(codec, parameters) < 0 || avcodec_open2(codec, rtspDecoder, nullptr) < 0) {
+        avformat_close_input(&formatContext); allSinksClosed = true; return;
+      }
       AVPacket* packet = av_packet_alloc();
+      if (!packet) { avformat_close_input(&formatContext); allSinksClosed = true; return; }
       while (demuxerRunning && !allSinksClosed) {
+        interrupt.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         int rcRead = av_read_frame(formatContext, packet);
         if (rcRead < 0) {
           break;
@@ -1693,6 +1754,7 @@ int runReceiver(const Options& options) {
       }
       av_packet_free(&packet);
       avformat_close_input(&formatContext);
+      demuxerRunning = false;
       std::cout << "RTSP demuxer thread exiting.\n";
     });
   }
@@ -1708,7 +1770,9 @@ int runReceiver(const Options& options) {
     client->setDiagnosticOptions(options.diagnosticDir, options.dumpRtp, options.dumpAccessUnits);
     clientPtr = client.get();
 
-    if (!client->start(options.width, options.height, static_cast<int>(options.fps))) {
+    if (options.playoutDelayMs >= 0) client->setPlayoutDelayMs(options.playoutDelayMs);
+    accepted.value = INVALID_SOCKET_VAL; // Client takes ownership even if startup fails.
+    if (!client->start(options.automaticFormat ? 0 : options.width, options.automaticFormat ? 0 : options.height, options.automaticFormat ? 0 : static_cast<int>(options.fps), options.connectedSocket)) {
       std::cerr << "Failed to start PhoneCamClient with target " << options.width << "x" << options.height << " @ " << static_cast<int>(options.fps) << " fps\n";
       if (demuxerThread.joinable()) {
         demuxerRunning = false;
@@ -1752,6 +1816,18 @@ int runReceiver(const Options& options) {
     return status;
   };
 
+  if (options.automaticFormat && client) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (client->isRunning() && std::chrono::steady_clock::now() < deadline) {
+      const auto format = client->negotiatedFormat();
+      if (format.width > 0) { options.width = format.width; options.height = format.height; options.fps = static_cast<float>(format.fps); break; }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  if (client) {
+    const auto format = client->negotiatedFormat();
+    std::cout << "Negotiated source: " << format.width << "x" << format.height << " @ " << format.fps << " fps\n";
+  }
   // Immediately configure and start sinks so Virtual Camera and Preview publish at startup
   configureSinks(sink, options, g_d3d11Device, g_d3d11Context, nullptr);
   int initWidth = options.width > 0 ? options.width : 1920;
@@ -1759,7 +1835,11 @@ int runReceiver(const Options& options) {
   sinkStarted = sink.start(initWidth, initHeight, options.fps);
   sink.updateStatus(buildStatus("connecting", initWidth, initHeight));
 
-  while (!allSinksClosed) {
+  while (!allSinksClosed && (!options.listen || listenRunning)) {
+    if (client && !client->isRunning()) break;
+    if (!options.rtspUrl.empty() && !demuxerRunning) {
+      std::lock_guard<std::mutex> lock(queueMutex); if (frameQueue.empty()) break;
+    }
     DecodedFrame df;
     bool hasFrame = false;
     {
@@ -1941,6 +2021,7 @@ int runReceiver(const Options& options) {
               << " fps, loss " << finalLossPct << "%, decode errors " << decodeErrors << "\n";
   }
 
+  std::cout << "Frames with different source resolution: " << differentSourceFrames.load() << "\n";
   bool verificationPass = true;
   if (options.durationExplicit && options.durationSeconds > 0) {
     const double expectedMinFps = 0.95 * options.fps;
@@ -1981,7 +2062,7 @@ int runReceiver(const Options& options) {
               << "/" << options.maxFrames << " frames.\n";
   }
 
-  return exitCode;
+  return allSinksClosed && options.listen ? 3 : exitCode;
 }
 
 int runSelfTest(const Options& options) {
@@ -2036,11 +2117,63 @@ int runSelfTest(const Options& options) {
 
 } // namespace
 
+int runListenReceiver(Options options) {
+  std::signal(SIGINT, [](int) { listenRunning = 0; });
+  phonecam::ReceiverListener listener(options.listenPort);
+  const auto name = phonecam::computerName();
+  phonecam::ReceiverAdvertisement advertisement(name, listener.port());
+  ConnectionPanel panel(name, phonecam::localIPv4Addresses(), listener.port());
+  options.automaticFormat = !options.widthHeightExplicit && !options.fpsExplicit;
+  while (listenRunning && panel.pump()) {
+    std::string peer;
+    auto socket = listener.acceptPhone(peer, std::chrono::milliseconds(50));
+    if (socket == INVALID_SOCKET_VAL) continue;
+    options.connectedSocket = socket;
+    options.connectHost = peer;
+    options.tcp = true;
+    panel.status("Phone connected. Starting camera…");
+    panel.show(false);
+    const int result = runReceiver(options);
+    if (result == 3) return 0;
+    if (options.maxFrames > 0) return result;
+    panel.show(true);
+    panel.status("Phone disconnected. Ready to reconnect — keep the phone app open.");
+  }
+  return 0;
+}
+
+int printDependencyInfo(bool checkRelease) {
+  struct Library { const char* name; const char* license; const char* configuration; };
+  const Library libraries[] = {
+    {"avcodec", avcodec_license(), avcodec_configuration()},
+    {"avformat", avformat_license(), avformat_configuration()},
+    {"avutil", avutil_license(), avutil_configuration()},
+    {"swscale", swscale_license(), swscale_configuration()}
+  };
+  bool allowed = true;
+  for (const auto& library : libraries) {
+    std::cout << library.name << ": " << library.license << "\n" << library.configuration << "\n";
+    const std::string license = library.license, configuration = library.configuration;
+    allowed = allowed && license.rfind("LGPL", 0) == 0 &&
+        configuration.find("--enable-gpl") == std::string::npos &&
+        configuration.find("--enable-nonfree") == std::string::npos &&
+        configuration.find("--enable-shared") != std::string::npos;
+  }
+  if (checkRelease && !allowed) {
+    std::cerr << "Release blocked: use shared LGPL FFmpeg libraries without GPL/nonfree components.\n";
+    return 2;
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && (std::string(argv[1]) == "--dependency-info" || std::string(argv[1]) == "--release-check"))
+    return printDependencyInfo(std::string(argv[1]) == "--release-check");
   HRESULT hrComMain = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   (void)hrComMain;
   try {
     Options options = parseOptions(argc, argv);
+    if (options.listen) return runListenReceiver(options);
 
     if (options.version || options.buildInfo) {
       wchar_t exePath[MAX_PATH] = {0};
@@ -2066,7 +2199,7 @@ int main(int argc, char** argv) {
       std::wstring verifierCmd = L"\"" + verifierExe + L"\"";
 
       std::cout << "[Installer] Launching out-of-process verifier executable:\n  " << std::string(verifierCmd.begin(), verifierCmd.end()) << "\n\n";
-      
+
       STARTUPINFOW si = { sizeof(si) };
       PROCESS_INFORMATION pi = {0};
       if (CreateProcessW(nullptr, &verifierCmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
@@ -2142,7 +2275,7 @@ int main(int argc, char** argv) {
     if (options.removeVirtualCamera) {
       std::string err;
       const bool ok = phonecam::unregisterMediaFoundationVirtualCamera(&err);
-      
+
       std::cout << "\n[Uninstaller] Virtual camera unregistration executed. Verifying absence via external out-of-process verifier...\n";
       const int verifierResult = launchExternalVerifier();
 

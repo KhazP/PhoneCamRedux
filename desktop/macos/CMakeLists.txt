@@ -22,6 +22,7 @@ target_link_libraries(phonecam-receiver PRIVATE
   "-framework CoreVideo"
   "-framework AVFoundation"
   "-framework QuartzCore"
+  "-framework CoreImage"
 )
 
 set_target_properties(phonecam-receiver PROPERTIES
@@ -33,9 +34,10 @@ set_target_properties(phonecam-receiver PROPERTIES
   XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
   XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
 )
+target_compile_options(phonecam-receiver PRIVATE -fobjc-arc)
 
 # CoreMediaIO Camera Extension target
-add_executable(PhoneCamCMIO
+add_executable(PhoneCamCMIO EXCLUDE_FROM_ALL
   src/cmio_extension.mm
   src/phonecam_ipc.h
 )

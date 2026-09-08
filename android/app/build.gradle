@@ -15,7 +15,7 @@ if (hasReleaseKeystore) {
 
 android {
     namespace 'com.phonecam'
-    compileSdk 34
+    compileSdk 36
 
     signingConfigs {
         if (hasReleaseKeystore) {
@@ -35,18 +35,18 @@ android {
     defaultConfig {
         applicationId 'com.phonecam'
         minSdk 24
-        targetSdk 34
+        targetSdk 36
         versionCode 1
         versionName '0.1.0'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         vectorDrawables { useSupportLibrary = true }
-        
-        // Force 16 KB page alignment for Android 15+ compatibility
+
+        // Supported ABIs. Native ELF alignment is verified on the final bundle.
         ndk {
             //noinspection ChromeOsAbiSupport
             abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'
         }
-        
+
         // Developer/Vendor name
         manifestPlaceholders = [
             appDeveloper: 'ScSyn'
@@ -57,17 +57,17 @@ android {
         release {
             minifyEnabled = false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
-            
-            // Enable 16 KB page alignment
+            // Release signing is supplied by the distributor; never use the debug key.
+
+            // Retain native symbols for diagnostics
             ndk {
                 debugSymbolLevel 'FULL'
             }
         }
         debug {
             debuggable = true
-            
-            // Enable 16 KB page alignment for debug builds too
+
+            // Retain native symbols for diagnostics for debug builds too
             ndk {
                 debugSymbolLevel 'FULL'
             }
@@ -80,7 +80,7 @@ android {
         }
     }
 
-    // Enable 16 KB page size support
+    // Model assets are stored without compression
     androidResources {
         noCompress 'tflite'
     }
@@ -110,4 +110,4 @@ dependencies {
 
     testImplementation 'junit:junit:4.13.2'
 }
- 
+

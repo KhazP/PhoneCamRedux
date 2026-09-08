@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 public struct StreamMetrics {
     public var connectionMode: String // "WiFi UDP" / "USB TCP"
@@ -31,6 +32,8 @@ public class StreamController: ControlClientDelegate, CaptureEncoderDelegate {
     public weak var listener: StreamControllerListener?
 
     private let controlClient = ControlClient()
+    private let mediaLock = NSLock()
+    private var controlEnabled = false
     private var encoder: CaptureEncoder?
     private var sender: UdpStreamSender?
     private var packetizer = RtpSwiftPacketizer()
@@ -48,15 +51,27 @@ public class StreamController: ControlClientDelegate, CaptureEncoderDelegate {
 
     public init() {
         controlClient.delegate = self
+        controlClient.onConnectionStatus = { [weak self] status in
+            guard let self = self else { return }
+            DispatchQueue.main.async { self.listener?.streamControllerDidUpdateStatus(self, status: status) }
+        }
+    }
+
+    public func connect(to endpoint: NWEndpoint) {
+        stopControl()
+        controlEnabled = true
+        controlClient.connect(to: endpoint)
     }
 
     public func startControl() {
+        controlEnabled = true
         controlClient.start()
         listener?.streamControllerDidUpdateStatus(self, status: "Control channel listening")
         updateMetrics()
     }
 
     public func stopControl() {
+        controlEnabled = false
         controlClient.stop()
         stopStreaming()
         listener?.streamControllerDidUpdateStatus(self, status: "Control channel stopped")
@@ -64,6 +79,7 @@ public class StreamController: ControlClientDelegate, CaptureEncoderDelegate {
     }
 
     public func isStreaming() -> Bool {
+        mediaLock.lock(); defer { mediaLock.unlock() }
         return encoder != nil
     }
 
@@ -92,8 +108,7 @@ public class StreamController: ControlClientDelegate, CaptureEncoderDelegate {
     // MARK: - ControlClientDelegate
 
     public func controlClientDidReceiveStart(_ client: ControlClient, ladder: Ladder) {
-        let destinationIp = "127.0.0.1"
-        let destinationPort: UInt16 = 5004
+        guard controlEnabled, let (destinationIp, destinationPort) = client.destination else { return }
         startStreaming(ladder: ladder, targetIp: destinationIp, targetPort: destinationPort)
     }
 
@@ -125,13 +140,16 @@ public class StreamController: ControlClientDelegate, CaptureEncoderDelegate {
     // MARK: - CaptureEncoderDelegate
 
     public func captureEncoderDidOutputAccessUnit(_ encoder: CaptureEncoder, data: Data, ptsUs: Int64, isKeyFrame: Bool) {
+        mediaLock.lock()
+        let current = self.encoder === encoder
+        let activeSender = sender
+        mediaLock.unlock()
+        guard current else { return }
         if controlClient.isTcpConnected {
             let packets = packetizer.packetize(accessUnit: data, ptsUs: ptsUs)
             var totalBytes: Int64 = 0
-            for packet in packets {
-                totalBytes += Int64(packet.count)
-                controlClient.sendTcpMedia(packet: packet)
-            }
+            totalBytes = Int64(packets.reduce(0) { $0 + $1.count })
+            controlClient.sendTcpMedia(packets: packets)
 
             tcpFrameCounter += 1
             tcpByteCounter += totalBytes
@@ -147,7 +165,7 @@ public class StreamController: ControlClientDelegate, CaptureEncoderDelegate {
                 updateMetrics(fps: liveFps, mbps: liveMbps)
             }
         } else {
-            sender?.onAccessUnit(annexB: data, ptsUs: ptsUs)
+            activeSender?.onAccessUnit(annexB: data, ptsUs: ptsUs, isKeyFrame: isKeyFrame)
         }
     }
 
@@ -180,6 +198,7 @@ public class StreamController: ControlClientDelegate, CaptureEncoderDelegate {
     }
 
     private func startStreaming(ladder: Ladder, targetIp: String, targetPort: UInt16) {
+        stopStreaming()
         self.targetIp = targetIp
         self.targetPort = targetPort
         activeLadder = ladder
@@ -195,14 +214,16 @@ public class StreamController: ControlClientDelegate, CaptureEncoderDelegate {
             codec: ladder.codec,
             cameraPosition: selectedCameraPosition
         )
+        mediaLock.lock()
         self.encoder = captureEncoder
+        mediaLock.unlock()
 
         tcpFrameCounter = 0
         tcpByteCounter = 0
         tcpLastMetricsWindowStart = Date()
 
         if !controlClient.isTcpConnected {
-            let udpSender = UdpStreamSender(targetIp: targetIp, targetPort: targetPort, packetizer: packetizer) { [weak self] stats in
+            let udpSender = UdpStreamSender(targetIp: targetIp, targetPort: targetPort, packetizer: packetizer, onKeyFrameNeeded: { [weak captureEncoder] in captureEncoder?.requestKeyFrame() }) { [weak self] stats in
                 guard let self = self else { return }
                 self.updateMetrics(fps: Double(stats.fps), mbps: stats.mbps)
                 self.listener?.streamControllerDidUpdateStatus(
@@ -210,7 +231,9 @@ public class StreamController: ControlClientDelegate, CaptureEncoderDelegate {
                     status: "UDP \(ladder.width)x\(ladder.height)@\(ladder.fps): \(stats.fps) fps, \(String(format: "%.1f", stats.mbps)) Mbps, \(stats.packetsSent) pkts"
                 )
             }
+            mediaLock.lock()
             self.sender = udpSender
+            mediaLock.unlock()
             udpSender.start()
         } else {
             updateMetrics(fps: Double(ladder.fps), mbps: Double(ladder.bitrateBps) / 1_000_000.0)
@@ -222,10 +245,15 @@ public class StreamController: ControlClientDelegate, CaptureEncoderDelegate {
     }
 
     private func stopStreaming() {
-        encoder?.stop()
+        mediaLock.lock()
+        let oldEncoder = encoder
+        let oldSender = sender
         encoder = nil
-        sender?.stop()
         sender = nil
+        mediaLock.unlock()
+        // Drain callbacks without holding the lock they use to snapshot media state.
+        oldEncoder?.stop()
+        oldSender?.stop()
         activeLadder = nil
         listener?.streamControllerDidUpdateStatus(self, status: "Streaming stopped")
         updateMetrics()

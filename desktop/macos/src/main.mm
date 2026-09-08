@@ -4,6 +4,8 @@
 #import <CoreVideo/CoreVideo.h>
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreImage/CoreImage.h>
+#include <cstring>
 #include "phonecam_client.h"
 #include "control_parser.h"
 #include "discovery.h"
@@ -85,6 +87,7 @@ public:
 
     void reset() {
         if (session_) {
+            VTDecompressionSessionWaitForAsynchronousFrames(session_);
             VTDecompressionSessionInvalidate(session_);
             CFRelease(session_);
             session_ = nullptr;
@@ -147,14 +150,17 @@ public:
             uint8_t type = (nalData[0] >> 1) & 0x3F;
 
             if (type == 32) { // VPS
-                vps_.assign(nalData, nalData + nalLen);
-                hasParameterSets = true;
+                std::vector<uint8_t> incoming(nalData, nalData + nalLen);
+                hasParameterSets |= incoming != vps_;
+                vps_ = std::move(incoming);
             } else if (type == 33) { // SPS
-                sps_.assign(nalData, nalData + nalLen);
-                hasParameterSets = true;
+                std::vector<uint8_t> incoming(nalData, nalData + nalLen);
+                hasParameterSets |= incoming != sps_;
+                sps_ = std::move(incoming);
             } else if (type == 34) { // PPS
-                pps_.assign(nalData, nalData + nalLen);
-                hasParameterSets = true;
+                std::vector<uint8_t> incoming(nalData, nalData + nalLen);
+                hasParameterSets |= incoming != pps_;
+                pps_ = std::move(incoming);
             } else {
                 size_t currentOffset = sampleBufferData.size();
                 sampleBufferData.resize(currentOffset + 4 + nalLen);
@@ -166,7 +172,7 @@ public:
             }
         }
 
-        if (hasParameterSets && !vps_.empty() && !sps_.empty() && !pps_.empty()) {
+        if ((hasParameterSets || !session_) && !vps_.empty() && !sps_.empty() && !pps_.empty()) {
             recreateSession();
         }
 
@@ -224,7 +230,8 @@ public:
         CFRelease(blockBuffer);
         if (status != noErr) return;
 
-        VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression;
+        // Synchronous submission bounds decoded surfaces when the consumer stalls.
+        VTDecodeFrameFlags flags = 0;
         VTDecodeInfoFlags infoFlagsOut;
         VTDecompressionSessionDecodeFrame(
             session_,
@@ -243,6 +250,7 @@ private:
             formatDesc_ = nullptr;
         }
         if (session_) {
+            VTDecompressionSessionWaitForAsynchronousFrames(session_);
             VTDecompressionSessionInvalidate(session_);
             CFRelease(session_);
             session_ = nullptr;
@@ -250,7 +258,7 @@ private:
 
         const uint8_t* parameterSetPointers[3] = { vps_.data(), sps_.data(), pps_.data() };
         const size_t parameterSetSizes[3] = { vps_.size(), sps_.size(), pps_.size() };
-        
+
         OSStatus status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
             kCFAllocatorDefault,
             3,
@@ -276,7 +284,7 @@ private:
             &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks
         );
-        
+
         int formatType = kCVPixelFormatType_32BGRA;
         CFNumberRef pixelFormatNumber = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &formatType);
         CFDictionarySetValue(
@@ -309,7 +317,7 @@ private:
         CVImageBufferRef imageBuffer,
         CMTime presentationTimeStamp,
         CMTime presentationDuration) {
-        
+
         uint32_t rtpTimestamp = (uint32_t)(uintptr_t)sourceFrameRefCon;
         if (status == noErr && imageBuffer) {
             auto* decoder = static_cast<VideoToolboxDecoder*>(decompressionRefCon);
@@ -355,13 +363,19 @@ inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::P
 }
 #endif
 
-@interface PreviewView : NSView
+@interface PreviewView : NSView {
+    std::atomic<bool> updatePending_;
+    CIContext* imageContext_;
+}
+- (void)updateFrame:(CVPixelBufferRef)pixelBuffer;
 @end
 
 @implementation PreviewView
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
     if (self) {
+        updatePending_ = false;
+        imageContext_ = [CIContext contextWithOptions:nil];
         self.wantsLayer = YES;
         self.layer.contentsGravity = kCAGravityResizeAspect;
     }
@@ -369,8 +383,15 @@ inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::P
 }
 
 - (void)updateFrame:(CVPixelBufferRef)pixelBuffer {
+    if (updatePending_.exchange(true)) return;
+    CVPixelBufferRetain(pixelBuffer);
     dispatch_async(dispatch_get_main_queue(), ^{
-        self.layer.contents = (__bridge id)pixelBuffer;
+        CIImage* image = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+        CGImageRef rendered = [imageContext_ createCGImage:image fromRect:image.extent];
+        self.layer.contents = (__bridge id)rendered;
+        if (rendered) CGImageRelease(rendered);
+        CVPixelBufferRelease(pixelBuffer);
+        updatePending_ = false;
     });
 }
 @end
@@ -400,16 +421,16 @@ inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::P
                                               defer:NO];
     [window_ setTitle:@"PhoneCam macOS Receiver"];
     [window_ setDelegate:self];
-    
+
     previewView_ = [[PreviewView alloc] initWithFrame:rect];
     [window_ setContentView:previewView_];
     [window_ makeKeyAndOrderFront:nil];
     [window_ center];
-    
+
     [NSApp activateIgnoringOtherApps:YES];
-    
+
     exitCode_ = 0;
-    
+
     decoder_ = std::make_unique<VideoToolboxDecoder>([self](CVPixelBufferRef pb, uint32_t timestamp) {
         if (self->client_) {
             self->client_->reportDecodedFrame(timestamp);
@@ -419,10 +440,10 @@ inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::P
         sendIpcFrame(pb, timestamp, self->ipcClient_);
 #endif
     });
-    
+
     std::cout << "Starting client connecting to host: " << gOptions.host << "\n";
     phonecam::TransportMode mode = gOptions.tcp ? phonecam::TransportMode::TCP : phonecam::TransportMode::UDP;
-    
+
     client_ = std::make_unique<phonecam::PhoneCamClient>(mode, gOptions.host);
     if (!gOptions.diagnosticDir.empty() || gOptions.dumpRtp || gOptions.dumpAccessUnits) {
         client_->setDiagnosticOptions(gOptions.diagnosticDir, gOptions.dumpRtp, gOptions.dumpAccessUnits);
@@ -430,43 +451,43 @@ inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::P
     client_->setFrameCallback([self](const uint8_t* data, size_t len, uint32_t timestamp, bool) {
         self->decoder_->decodeFrame(data, len, timestamp);
     });
-    
+
     if (!client_->start(gOptions.width, gOptions.height, gOptions.fps)) {
         std::cerr << "Failed to start PhoneCamClient\n";
         [NSApp terminate:nil];
         return;
     }
-    
+
     statsRunning_ = true;
     statsThread_ = std::thread([self]() {
         auto startTime = std::chrono::steady_clock::now();
         auto lastStatsTime = startTime;
-        
+
         uint64_t totalFramesDecoded = 0;
         uint64_t totalFramesReceived = 0;
         double totalFrameAgeMsSum = 0.0;
         uint64_t totalFrameAgeCount = 0;
         uint64_t lastNackRecoveries = 0;
         double lastLossPercent = 0.0;
-        
+
         while (self->statsRunning_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (!self->statsRunning_) break;
-            
+
             auto now = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(now - startTime).count();
-            
+
             if (gOptions.duration > 0.0 && elapsed >= gOptions.duration) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self->window_ close];
                 });
                 break;
             }
-            
+
             double elapsedStats = std::chrono::duration<double>(now - lastStatsTime).count();
             if (elapsedStats >= gOptions.statsInterval) {
                 auto stats = self->client_->getStats();
-                
+
                 if (gOptions.oneLineStatus || gOptions.statusFormat == "json") {
                     std::cout << "{\"fps\":" << std::fixed << std::setprecision(1) << stats.decodeFps
                               << ",\"mbps\":" << std::fixed << std::setprecision(1) << (stats.networkBytes * 8.0 / (elapsedStats > 0.0 ? elapsedStats : 1.0) / 1000000.0)
@@ -482,7 +503,7 @@ inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::P
                               << " | Decode FPS: " << std::setprecision(1) << stats.decodeFps
                               << " | Frame Age: " << std::setprecision(1) << stats.avgFrameAgeMs << " ms\n" << std::flush;
                 }
-                
+
                 totalFramesDecoded += (uint64_t)(stats.decodeFps * elapsedStats);
                 totalFramesReceived += (uint64_t)(stats.networkFps * elapsedStats);
                 if (stats.avgFrameAgeMs > 0.0) {
@@ -491,14 +512,14 @@ inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::P
                 }
                 lastNackRecoveries = stats.nackRecoveries;
                 lastLossPercent = stats.lossPercent;
-                
+
                 lastStatsTime = now;
             }
         }
-        
+
         auto endTime = std::chrono::steady_clock::now();
         double totalDuration = std::chrono::duration<double>(endTime - startTime).count();
-        
+
         auto stats = self->client_->getStats();
         double elapsedStats = std::chrono::duration<double>(endTime - lastStatsTime).count();
         if (elapsedStats > 0.0) {
@@ -511,19 +532,15 @@ inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::P
             lastNackRecoveries = stats.nackRecoveries;
             lastLossPercent = stats.lossPercent;
         }
-        
+
         bool success = true;
         double finalAvgDecodeFps = totalDuration > 0.0 ? (double)totalFramesDecoded / totalDuration : 0.0;
         double finalAvgNetworkFps = totalDuration > 0.0 ? (double)totalFramesReceived / totalDuration : 0.0;
         double finalAvgFrameAge = totalFrameAgeCount > 0 ? totalFrameAgeMsSum / totalFrameAgeCount : 0.0;
-        
-        if (gOptions.fps >= 60) {
-            if (finalAvgDecodeFps < 55.0) success = false;
-        } else {
-            if (finalAvgDecodeFps < 0.9 * gOptions.fps) success = false;
-        }
+
+        if (finalAvgDecodeFps < 0.9 * gOptions.fps) success = false;
         if (lastLossPercent >= 1.0) success = false;
-        
+
         std::cout << "\n{\"duration_sec\": " << std::fixed << std::setprecision(1) << totalDuration
                   << ", \"total_packets\": " << stats.networkPackets
                   << ", \"loss_percent\": " << std::setprecision(2) << lastLossPercent
@@ -532,7 +549,7 @@ inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::P
                   << ", \"avg_decode_fps\": " << std::setprecision(1) << finalAvgDecodeFps
                   << ", \"avg_frame_age_ms\": " << std::setprecision(1) << finalAvgFrameAge
                   << ", \"success\": " << (success ? "true" : "false") << "}\n" << std::flush;
-        
+
         self->exitCode_ = success ? 0 : 1;
     });
 }
@@ -545,6 +562,7 @@ inline void sendIpcFrame(CVPixelBufferRef pb, uint32_t rtpTimestamp, phonecam::P
     if (statsThread_.joinable()) {
         statsThread_.join();
     }
+    decoder_.reset();
     std::exit(exitCode_);
 }
 
@@ -557,10 +575,10 @@ void sigintHandler(int) {
 
 int runHeadless() {
     signal(SIGINT, sigintHandler);
-    
+
     std::cout << "Starting headless client connecting to host: " << gOptions.host << "\n";
     phonecam::TransportMode mode = gOptions.tcp ? phonecam::TransportMode::TCP : phonecam::TransportMode::UDP;
-    
+
 #if defined(__APPLE__) || defined(__linux__) || defined(__unix__)
     auto ipcClient = std::make_shared<phonecam::PhoneCamIPCClient>();
 #endif
@@ -578,40 +596,40 @@ int runHeadless() {
         sendIpcFrame(pb, timestamp, *ipcClient);
 #endif
     });
-    
+
     client->setFrameCallback([&decoder](const uint8_t* data, size_t len, uint32_t timestamp, bool) {
         decoder->decodeFrame(data, len, timestamp);
     });
-    
+
     if (!client->start(gOptions.width, gOptions.height, gOptions.fps)) {
         std::cerr << "Failed to start client\n";
         return 1;
     }
-    
+
     auto startTime = std::chrono::steady_clock::now();
     auto lastStatsTime = startTime;
-    
+
     uint64_t totalFramesDecoded = 0;
     uint64_t totalFramesReceived = 0;
     double totalFrameAgeMsSum = 0.0;
     uint64_t totalFrameAgeCount = 0;
     uint64_t lastNackRecoveries = 0;
     double lastLossPercent = 0.0;
-    
+
     while (gKeepRunning) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        
+
         auto now = std::chrono::steady_clock::now();
         double elapsed = std::chrono::duration<double>(now - startTime).count();
-        
+
         if (gOptions.duration > 0.0 && elapsed >= gOptions.duration) {
             break;
         }
-        
+
         double elapsedStats = std::chrono::duration<double>(now - lastStatsTime).count();
         if (elapsedStats >= gOptions.statsInterval) {
             auto stats = client->getStats();
-            
+
                 if (gOptions.oneLineStatus || gOptions.statusFormat == "json") {
                     std::cout << "{\"fps\":" << std::fixed << std::setprecision(1) << stats.decodeFps
                               << ",\"mbps\":" << std::fixed << std::setprecision(1) << (stats.networkBytes * 8.0 / (elapsedStats > 0.0 ? elapsedStats : 1.0) / 1000000.0)
@@ -627,7 +645,7 @@ int runHeadless() {
                               << " | Decode FPS: " << std::setprecision(1) << stats.decodeFps
                               << " | Frame Age: " << std::setprecision(1) << stats.avgFrameAgeMs << " ms\n" << std::flush;
                 }
-            
+
             totalFramesDecoded += (uint64_t)(stats.decodeFps * elapsedStats);
             totalFramesReceived += (uint64_t)(stats.networkFps * elapsedStats);
             if (stats.avgFrameAgeMs > 0.0) {
@@ -636,14 +654,14 @@ int runHeadless() {
             }
             lastNackRecoveries = stats.nackRecoveries;
             lastLossPercent = stats.lossPercent;
-            
+
             lastStatsTime = now;
         }
     }
-    
+
     auto endTime = std::chrono::steady_clock::now();
     double totalDuration = std::chrono::duration<double>(endTime - startTime).count();
-    
+
     auto stats = client->getStats();
     double elapsedStats = std::chrono::duration<double>(endTime - lastStatsTime).count();
     if (elapsedStats > 0.0) {
@@ -656,21 +674,17 @@ int runHeadless() {
         lastNackRecoveries = stats.nackRecoveries;
         lastLossPercent = stats.lossPercent;
     }
-    
+
     client->stop();
-    
+
     bool success = true;
     double finalAvgDecodeFps = totalDuration > 0.0 ? (double)totalFramesDecoded / totalDuration : 0.0;
     double finalAvgNetworkFps = totalDuration > 0.0 ? (double)totalFramesReceived / totalDuration : 0.0;
     double finalAvgFrameAge = totalFrameAgeCount > 0 ? totalFrameAgeMsSum / totalFrameAgeCount : 0.0;
-    
-    if (gOptions.fps >= 60) {
-        if (finalAvgDecodeFps < 55.0) success = false;
-    } else {
-        if (finalAvgDecodeFps < 0.9 * gOptions.fps) success = false;
-    }
+
+    if (finalAvgDecodeFps < 0.9 * gOptions.fps) success = false;
     if (lastLossPercent >= 1.0) success = false;
-    
+
     std::cout << "\n{\"duration_sec\": " << std::fixed << std::setprecision(1) << totalDuration
               << ", \"total_packets\": " << stats.networkPackets
               << ", \"loss_percent\": " << std::setprecision(2) << lastLossPercent
@@ -679,7 +693,7 @@ int runHeadless() {
               << ", \"avg_decode_fps\": " << std::setprecision(1) << finalAvgDecodeFps
               << ", \"avg_frame_age_ms\": " << std::setprecision(1) << finalAvgFrameAge
               << ", \"success\": " << (success ? "true" : "false") << "}\n" << std::flush;
-              
+
     return success ? 0 : 1;
 }
 
@@ -729,7 +743,7 @@ int main(int argc, char** argv) {
             return 0;
         }
     }
-    
+
     if (gOptions.autoDiscover) {
         std::vector<phonecam::DiscoveryDevice> devices = phonecam::runDiscovery(5, gOptions.pairCode);
         if (devices.empty()) {
