@@ -86,6 +86,20 @@ jobs:
           }
           "VCPKG_INSTALLATION_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Prepare vcpkg binary cache
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:GITHUB_WORKSPACE "vcpkg-cache"
+          New-Item -ItemType Directory -Force $cache | Out-Null
+          "VCPKG_DEFAULT_BINARY_CACHE=$cache" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache/restore@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-x64-windows-${{ hashFiles('desktop/windows/vcpkg.json') }}-${{ github.run_id }}
+          restore-keys: vcpkg-x64-windows-${{ hashFiles('desktop/windows/vcpkg.json') }}-
+
       - name: Configure receiver
         shell: pwsh
         run: |
@@ -94,6 +108,14 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows `
             -DPHONECAM_WITH_SOFTCAM=OFF
+
+      # Saved even when a later step fails, so packages that did build are not rebuilt.
+      - name: Save vcpkg binary cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-x64-windows-${{ hashFiles('desktop/windows/vcpkg.json') }}-${{ github.run_id }}
 
       - name: Build receiver
         shell: pwsh
