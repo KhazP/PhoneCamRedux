@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <algorithm>
 
+#include "frame_fit.h"
 #include "virtual_camera_ipc.h"
 
 #ifndef MF_E_MEDIA_STREAM_NOT_STARTED
@@ -439,6 +440,7 @@ private:
     LONGLONG lastEmitHns = 0;
     std::vector<uint8_t> ipcData;
     std::vector<uint8_t> downsampleBuffer;
+    std::vector<uint8_t> scaleBuffer;
 
     // High-resolution waitable timer for accurate frame pacing. std::this_thread::
     // sleep_for rounds up to the ~15.6 ms scheduler tick, which turned a 33.3 ms
@@ -580,7 +582,11 @@ private:
               const LONG pitchNV12 = locked2D ? dstPitch : static_cast<LONG>(reqW);
               const LONG pitchYUY2 = locked2D ? dstPitch : static_cast<LONG>(reqW) * 2;
 
-              if (gotRealFrame && header.isActive && !ipcData.empty() && header.width > 0 && header.height > 0) {
+              // A header that claims more BGRA pixels than were published shows the placeholder.
+              const bool shortBgra = header.pixelFormat == static_cast<uint32_t>(IpcPixelFormat::BGRA32) &&
+                  !HoldsBgraFrame(header.width, header.height, ipcData.size());
+
+              if (gotRealFrame && header.isActive && !ipcData.empty() && header.width > 0 && header.height > 0 && !shortBgra) {
                 const uint8_t* pSrc = ipcData.data();
                 uint32_t srcW = header.width;
                 uint32_t srcH = header.height;
@@ -592,6 +598,11 @@ private:
                   pSrc = downsampleBuffer.data();
                   srcW = 1920;
                   srcH = 1080;
+                }
+
+                // The consumer picks the size; the receiver may publish another one.
+                if (header.pixelFormat == static_cast<uint32_t>(IpcPixelFormat::BGRA32)) {
+                  FitBgraToRequest(pSrc, srcW, srcH, reqW, reqH, scaleBuffer);
                 }
 
                 if (reqSubtype == MFVideoFormat_RGB32 || reqSubtype == MFVideoFormat_ARGB32) {
