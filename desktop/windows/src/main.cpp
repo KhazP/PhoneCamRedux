@@ -57,6 +57,7 @@ extern "C" {
 #include "phonecam_beacon.h"
 #include "transport_policy.h"
 #include "mf_virtual_camera.h"
+#include "bgr_to_bgra.h"
 #include "receiver_connection.h"
 #include "connection_panel.h"
 #include <csignal>
@@ -1164,7 +1165,9 @@ public:
       uint32_t h = frame.height > 0 ? frame.height : currentHeight;
       uint32_t stride = w * 4;
       uint32_t size = w * h * 4;
-      const uint8_t* planes[4] = { frame.bgr.data(), nullptr, nullptr, nullptr };
+      const uint8_t* bgra = phonecam::BgraFromBgr(frame.bgr, w, h, readbackBuffer);
+      if (!bgra) return false;
+      const uint8_t* planes[4] = { bgra, nullptr, nullptr, nullptr };
       uint32_t strides[4] = { stride, 0, 0, 0 };
       uint32_t sizes[4] = { size, 0, 0, 0 };
       return ipcWriter.writeFrameEx(w, h, phonecam::IpcPixelFormat::BGRA32, fpsNum, fpsDen, 1, strides, sizes, planes, sequence, tsHns);
