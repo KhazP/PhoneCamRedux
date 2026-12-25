@@ -43,6 +43,12 @@ if(NOT TARGET phonecam-core)
   endif()
 endif()
 
+if(BUILD_TESTING)
+  add_executable(bgr-to-bgra-tests tests/test_bgr_to_bgra.cpp)
+  target_include_directories(bgr-to-bgra-tests PRIVATE src)
+  add_test(NAME bgr-to-bgra-tests COMMAND bgr-to-bgra-tests)
+endif()
+
 set(FFMPEG_ROOT "" CACHE PATH "Path to an LGPL FFmpeg build containing include/ and lib/")
 if(NOT FFMPEG_ROOT)
   if(DEFINED ENV{FFMPEG_ROOT} AND EXISTS "$ENV{FFMPEG_ROOT}")
